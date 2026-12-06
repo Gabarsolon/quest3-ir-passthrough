@@ -10,7 +10,7 @@ public class SmokeTest extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
-            String report = MainActivity.root("id; /dev/quest3-ir-session/headset/ir-headset --check-only");
+            String report = MainActivity.root(getContext(), "id; /dev/quest3-ir-session/headset/ir-headset --check-only");
             if (!report.contains("uid=0(root)") || !report.contains("No hooks installed"))
                 throw new Exception("App could not verify temporary root and native preflight: " + report);
             result.putString("stream", "App uid " + android.os.Process.myUid() + " successfully called temporary root.\n" + report + "\n");

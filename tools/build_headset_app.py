@@ -41,23 +41,30 @@ def main():
     info.write_text('package com.gabarsolon.questir; final class BuildInfo {\n'
                     + f' static final String CONTROLLER_SHA256="{hashes["ir-headset"]}";\n'
                     + f' static final String READER_SHA256="{hashes["irfeed"]}";\n' + '}\n', encoding='utf-8')
+    sources = sorted((ROOT / 'headset/app/src/com/gabarsolon/questir').glob('*.java'))
     run(java_bin / 'javac.exe', '-source', '8', '-target', '8', '-classpath', sdk / 'android.jar',
-        '-d', classes, ROOT / 'headset/app/src/com/gabarsolon/questir/MainActivity.java',
-        ROOT / 'headset/app/src/com/gabarsolon/questir/SmokeTest.java', info)
+        '-d', classes, *sources, info)
     jar = output / 'app-classes.jar'
     run(java_bin / 'jar.exe', 'cf', jar, '-C', classes, '.')
     run(java_bin / 'java.exe', '-cp', sdk / 'd8.jar', 'com.android.tools.r8.D8',
         '--lib', sdk / 'android.jar', '--min-api', '26', '--output', dex, jar)
     unsigned = output / 'quest-ir-unsigned.apk'
-    run(sdk / 'aapt2.exe', 'link', '-I', sdk / 'android.jar', '--manifest',
-        ROOT / 'headset/app/AndroidManifest.xml', '-o', unsigned)
+    # aapt2 resource flow: compile the res dir, then link it as an overlay unit.
+    resources = output / 'res.zip'
+    if resources.exists():
+        resources.unlink()
+    run(sdk / 'aapt2.exe', 'compile', '--dir', ROOT / 'headset/app/res', '-o', resources)
+    run(sdk / 'aapt2.exe', 'link', '-I', sdk / 'android.jar', '-R', resources, '--auto-add-overlay',
+        '--manifest', ROOT / 'headset/app/AndroidManifest.xml', '-o', unsigned)
     with zipfile.ZipFile(unsigned, 'a', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as target:
         target.write(dex / 'classes.dex', 'classes.dex')
         for name in hashes:
             target.write(output / name, 'assets/' + name)
-        target.write(ROOT / 'headset/FRIDA-LICENSE.txt', 'assets/licenses/frida-core.txt')
         target.write(ROOT / 'LICENSE', 'assets/licenses/quest-ir.txt')
         target.write(ROOT / 'tools/vendor/sgsr1/LICENSE', 'assets/licenses/sgsr1.txt')
+        target.write(ROOT / 'headset/FRIDA-LICENSE.txt', 'assets/licenses/frida-core.txt')
+        # No adb keypair is bundled: each install generates its own key on first run
+        # (AdbShell.loadKey) and authorises its public half once via "Root setup".
     aligned = output / 'quest-ir-aligned.apk'
     run(sdk / 'zipalign.exe', '-f', '4', unsigned, aligned)
     keystore = CACHE / 'quest-ir-development.p12'

@@ -1,6 +1,7 @@
 package com.gabarsolon.questir;
 
 import android.app.Activity;
+import android.content.Context;
 import android.os.Bundle;
 import android.os.Handler;
 import android.graphics.Color;
@@ -46,7 +47,15 @@ public class MainActivity extends Activity {
         display.setTextColor(Color.WHITE); layout.addView(display);
         Button start = new Button(this); start.setText("Start IR"); layout.addView(start); start.setOnClickListener(v -> startIR());
         Button stop = new Button(this); stop.setText("Stop IR / restore RGB"); layout.addView(stop);
-        stop.setOnClickListener(v -> task(() -> root("if [ -x " + BASE + "/ir-headset ]; then " + BASE + "/ir-headset --stop; else echo 'IR is not staged'; fi")));
+        stop.setOnClickListener(v -> task(() -> root(MainActivity.this, "if [ -x " + BASE + "/ir-headset ]; then " + BASE + "/ir-headset --stop; else echo 'IR is not staged'; fi")));
+        Button setup = new Button(this); setup.setText("Root setup (one-time)"); layout.addView(setup);
+        setup.setOnClickListener(v -> task(() -> {
+            String path = AdbShell.writeBootstrap(MainActivity.this);
+            return "One-time root authorization. While rooted, in Singularity's rooted terminal run:\n\n"
+                 + "cat " + path + " >> /data/misc/adb/adb_keys\n\n"
+                 + "Then press Start IR. The key persists across reboots; root itself must be re-enabled "
+                 + "via Singularity each boot.";
+        }));
         detail = label("Options apply to the next run. New binaries, frames and logs stay in RAM.", 14); layout.addView(detail);
     }
 
@@ -55,8 +64,42 @@ public class MainActivity extends Activity {
         view.setTextColor(Color.rgb(225, 233, 242)); view.setPadding(0, 10, 0, 12); return view;
     }
     private static String quote(String value) { return "'" + value.replace("'", "'\"'\"'") + "'"; }
-    static String root(String command) throws Exception {
-        Process process = new ProcessBuilder("/data/local/tmp/su", "-c", command).redirectErrorStream(true).start();
+    // Root channels, tried in order. A su daemon is preferred when present: "su" is
+    // resolved on PATH (Magisk, installed through Singularity's built-in installer),
+    // the absolute paths cover other temporary-root providers. su is tried first
+    // (cheap, no socket; first call shows the Magisk Superuser grant prompt). When
+    // no su is installed every attempt fails fast and the app falls through to the
+    // ADB-TCP channel: FuguQuest/Singularity root makes adbd uid 0, so AdbShell
+    // talks to adbd on 127.0.0.1:5555 with the bundled key listed in
+    // /data/misc/adb/adb_keys (a file in /data, so it survives reboot).
+    private static final String[] ROOT_HELPERS = {
+        "su", "/system/bin/su", "/data/local/tmp/fugu/su", "/data/local/tmp/su"
+    };
+    private static final String NO_ROOT_MSG =
+        "No root channel is active. Press Root Now in Singularity (FuguQuest), then reopen this app; "
+        + "Quest IR runs its root commands through its bundled ADB key while root is live.";
+    static String root(Context context, String command) throws Exception {
+        Exception suFailure = null;
+        for (String helper : ROOT_HELPERS) {
+            // bare "su" is resolved on PATH (Magisk); absolute helpers must exist.
+            if (helper.contains("/") && !new File(helper).canExecute()) continue;
+            try { return rootVia(helper, command); }
+            catch (Exception error) { suFailure = error; }
+        }
+        try {
+            AdbShell.loadKey(context);
+            AdbShell.Result result = AdbShell.exec(command);
+            if (result.exit == 0) return result.stdout.trim();
+            throw new IOException(result.stdout.trim().isEmpty()
+                    ? "adb shell exited with " + result.exit : result.stdout.trim());
+        } catch (Exception adbFailure) {
+            String detail = adbFailure.getClass().getSimpleName() + ": " + adbFailure.getMessage();
+            if (suFailure != null) detail += " | su: " + suFailure.getMessage();
+            throw new IOException(NO_ROOT_MSG + " [" + detail + "]");
+        }
+    }
+    private static String rootVia(String helper, String command) throws Exception {
+        Process process = new ProcessBuilder(helper, "-c", command).redirectErrorStream(true).start();
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         Thread reader = new Thread(() -> {
             try (InputStream input = process.getInputStream()) {
@@ -107,7 +150,7 @@ public class MainActivity extends Activity {
                     + stage("irfeed", BuildInfo.READER_SHA256) + stage("ir-headset", BuildInfo.CONTROLLER_SHA256)
                     + "TMPDIR=" + BASE + " setsid " + BASE + "/ir-headset" + args
                     + " </dev/null >" + BASE + "/controller.log 2>&1 &";
-            root(command); return "Starting IR on the headset…";
+            root(MainActivity.this, command); return "Starting IR on the headset…";
         });
     }
     private final Runnable poll = new Runnable() {
@@ -115,7 +158,7 @@ public class MainActivity extends Activity {
             if (!resumed) return;
             if (busy.compareAndSet(false, true)) worker.execute(() -> {
                 try {
-                    String text = root("if [ -x " + BASE + "/ir-headset ]; then " + BASE + "/ir-headset --status; else echo '{\"status\":\"ready to stage\"}'; fi");
+                    String text = root(MainActivity.this, "if [ -x " + BASE + "/ir-headset ]; then " + BASE + "/ir-headset --status; else echo '{\"status\":\"ready to stage\"}'; fi");
                     JSONObject obj = new JSONObject(text); String status = obj.optString("status", "Unknown");
                     handler.post(() -> state.setText(status));
                 } catch (Exception error) { handler.post(() -> state.setText("Temporary root unavailable")); }

@@ -14,3 +14,6 @@ payload.bin
 # Local headset images and raw camera frames
 /captures/
 /frames/
+
+# adb per-install key material (never commit)
+headset/app/adbkey/
