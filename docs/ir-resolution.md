@@ -1,5 +1,10 @@
 # IR capture resolution on the tested Quest 3
 
+> **Update:** a native 1280×1024 readout *was* later achieved by patching the
+> SyncBoss MCU register table (these cameras are driven by the MCU, not camx).
+> See [ir-full-resolution.md](ir-full-resolution.md). The conclusion below holds
+> only for the stock Android/camx-visible configuration.
+
 **Result: no existing 1280×1024 IR stream was found on build 51154110174900520.**
 The working source remains 640×512 per eye. Both the live native HAL and the
 shipped sensor configuration describe a 640×513 RAW mode for cameras 0/1.

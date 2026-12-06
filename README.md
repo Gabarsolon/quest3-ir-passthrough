@@ -129,6 +129,7 @@ measurements, and the current geometry/translation limits.
 |---|---|
 | [System passthrough](docs/system-passthrough.md) | Maintained launcher, rendering methods, options, cleanup |
 | [IR resolution](docs/ir-resolution.md) | Sensor specification versus live modes; full-resolution investigation |
+| [Full resolution (1280×1024)](docs/ir-full-resolution.md) | Driving the OG01A1B at native 1280×1024 via the SyncBoss MCU: register table, SPL CRC, flash procedure, the tracking-scale blocker, recovery |
 | [Session notes](docs/session-2026-10-25.md) | Chronological experiments, failures, measurements, visual feedback |
 | [IR camera mapping](docs/ir-camera-mapping.md) | Physical eye mapping and DMA buffers; fd/PID examples are historical |
 | [Live IR feed](docs/live-ir-feed.md) | Earlier PC reader/viewer work |

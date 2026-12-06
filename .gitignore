@@ -17,3 +17,9 @@ payload.bin
 
 # adb per-install key material (never commit)
 headset/app/adbkey/
+
+# Proprietary firmware/libraries pulled for RE (never redistribute)
+*.bin
+*.so
+syncboss*
+spl.bin
