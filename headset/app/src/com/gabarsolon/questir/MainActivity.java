@@ -78,20 +78,44 @@ public class MainActivity extends Activity {
     private static final String NO_ROOT_MSG =
         "No root channel is active. Press Root Now in Singularity (FuguQuest), then reopen this app; "
         + "Quest IR runs its root commands through its bundled ADB key while root is live.";
+    // Printed before the command runs, only by a uid 0 shell. Its presence shows the
+    // channel granted root, so a nonzero exit after it is the command's own
+    // failure and must be reported as such, not as a missing root channel.
+    private static final String ROOT_MARKER = "QUESTIR_ROOT_OK";
+    private static String withMarker(String command) {
+        return "if [ \"$(id -u)\" = 0 ]; then echo " + ROOT_MARKER + "; else echo \"shell is uid $(id -u), not root\"; exit 1; fi; "
+                + command;
+    }
+    /** Returns the command output, or throws CommandFailed after root was reached, IOException before. */
+    private static String unwrap(String output, int exit) throws IOException {
+        String text = output.trim();
+        if (!text.startsWith(ROOT_MARKER)) {
+            // The command never ran as root: su missing or denied, or adbd not uid 0.
+            throw new IOException(text.isEmpty() ? "Temporary root is unavailable" : text);
+        }
+        text = text.substring(ROOT_MARKER.length()).trim();
+        if (exit != 0) throw new CommandFailed(text.isEmpty() ? "Root command exited with " + exit : text);
+        return text;
+    }
+    /** The root channel worked; the command itself failed. Never falls through to another channel. */
+    static final class CommandFailed extends IOException {
+        CommandFailed(String message) { super(message); }
+    }
     static String root(Context context, String command) throws Exception {
         Exception suFailure = null;
         for (String helper : ROOT_HELPERS) {
             // bare "su" is resolved on PATH (Magisk); absolute helpers must exist.
             if (helper.contains("/") && !new File(helper).canExecute()) continue;
             try { return rootVia(helper, command); }
+            catch (CommandFailed error) { throw error; }
             catch (Exception error) { suFailure = error; }
         }
         try {
             AdbShell.loadKey(context);
-            AdbShell.Result result = AdbShell.exec(command);
-            if (result.exit == 0) return result.stdout.trim();
-            throw new IOException(result.stdout.trim().isEmpty()
-                    ? "adb shell exited with " + result.exit : result.stdout.trim());
+            AdbShell.Result result = AdbShell.exec(withMarker(command));
+            return unwrap(result.stdout, result.exit);
+        } catch (CommandFailed commandFailure) {
+            throw commandFailure;
         } catch (Exception adbFailure) {
             String detail = adbFailure.getClass().getSimpleName() + ": " + adbFailure.getMessage();
             if (suFailure != null) detail += " | su: " + suFailure.getMessage();
@@ -99,7 +123,8 @@ public class MainActivity extends Activity {
         }
     }
     private static String rootVia(String helper, String command) throws Exception {
-        Process process = new ProcessBuilder(helper, "-c", command).redirectErrorStream(true).start();
+        Process process = new ProcessBuilder(helper, "-c", withMarker(command))
+                .redirectErrorStream(true).start();
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         Thread reader = new Thread(() -> {
             try (InputStream input = process.getInputStream()) {
@@ -112,9 +137,7 @@ public class MainActivity extends Activity {
             process.destroyForcibly(); reader.join(1000); throw new IOException("Root command timed out");
         }
         reader.join(1000);
-        String text = output.toString("UTF-8").trim();
-        if (process.exitValue() != 0) throw new IOException(text.isEmpty() ? "Temporary root is unavailable" : text);
-        return text;
+        return unwrap(output.toString("UTF-8"), process.exitValue());
     }
     private interface Job { String run() throws Exception; }
     private void task(Job job) {
@@ -128,9 +151,12 @@ public class MainActivity extends Activity {
     private String stage(String name, String digest) {
         String path = BASE + "/" + name;
         return "if [ \"$(sha256sum " + path + " 2>/dev/null | cut -d' ' -f1)\" != " + quote(digest) + " ]; then "
-                + "unzip -p " + quote(getApplicationInfo().sourceDir) + " assets/" + name + " > " + path + ".new || exit 1; "
-                + "test \"$(sha256sum " + path + ".new | cut -d' ' -f1)\" = " + quote(digest) + " || exit 1; "
-                + "chmod 0700 " + path + ".new && mv " + path + ".new " + path + " || exit 1; fi; ";
+                + "unzip -p " + quote(getApplicationInfo().sourceDir) + " assets/" + name + " > " + path + ".new"
+                + " || { echo " + quote("Could not extract " + name + " from the app") + "; exit 1; }; "
+                + "test \"$(sha256sum " + path + ".new | cut -d' ' -f1)\" = " + quote(digest)
+                + " || { echo " + quote("Checksum mismatch for extracted " + name + "; reinstall the app") + "; exit 1; }; "
+                + "chmod 0700 " + path + ".new && mv " + path + ".new " + path
+                + " || { echo " + quote("Could not install " + name + " into " + BASE) + "; exit 1; }; fi; ";
     }
     private void startIR() {
         final double value;
@@ -141,12 +167,13 @@ public class MainActivity extends Activity {
                 + " --filter " + quote(filter.getSelectedItem().toString())
                 + (aa.isChecked() ? " --aa edge" : "") + (display.isChecked() ? " --display-refresh 120" : "");
         task(() -> {
-            String command = "test \"$(id -u)\" = 0 || exit 1; "
-                    + "test \"$(stat -f -c %t /dev)\" = 1021994 || exit 1; "
-                    + "test \"$(getprop ro.build.version.incremental)\" = 51154110174900520 || exit 1; "
+            String command = "u=$(id -u); test \"$u\" = 0 || { echo \"Root shell runs as uid $u, not 0\"; exit 1; }; "
+                    + "test \"$(stat -f -c %t /dev)\" = 1021994 || { echo 'Unsupported root environment: /dev is not tmpfs'; exit 1; }; "
+                    + "b=$(getprop ro.build.version.incremental); test \"$b\" = 51154110174900520 || "
+                    + "{ echo \"Unsupported Horizon OS build $b; Quest IR needs build 51154110174900520 (v79)\"; exit 1; }; "
                     + "if [ -x " + BASE + "/ir-headset ]; then "
                     + BASE + "/ir-headset --status | grep -q '\"status\":\"stopped\"' || { echo 'Stop the running controller before starting again'; exit 1; }; fi; "
-                    + "mkdir -p " + BASE + " && chmod 0700 " + BASE + " || exit 1; "
+                    + "mkdir -p " + BASE + " && chmod 0700 " + BASE + " || { echo " + quote("Could not create " + BASE) + "; exit 1; }; "
                     + stage("irfeed", BuildInfo.READER_SHA256) + stage("ir-headset", BuildInfo.CONTROLLER_SHA256)
                     + "TMPDIR=" + BASE + " setsid " + BASE + "/ir-headset" + args
                     + " </dev/null >" + BASE + "/controller.log 2>&1 &";
