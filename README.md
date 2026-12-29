@@ -13,8 +13,8 @@ enlarged to the same size.
 
 ![Stock IR next to full-resolution IR](docs/images/ir-stock-vs-full.png)
 
-**Colour:** 2328×1748 against 4160×3120, in a dim room. Crisper, with more grain
-([details](#full-size-colour-passthrough)).
+**Colour:** 2328×1748 against 4160×3120, a bright screen in a dark room. Crisper,
+with more grain, most of it in dark areas ([details](#full-size-colour-passthrough)).
 
 ![Stock colour next to full-size colour](docs/images/colour-stock-vs-full.png)
 
