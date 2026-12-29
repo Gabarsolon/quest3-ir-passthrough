@@ -191,14 +191,14 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar bar) { saveSettings(); applyColourSettings(); }
         });
         /* Fine detail the NEW mode keeps although it may be noise (chipTexture, 0.5 = 100 %); applies live. */
-        int savedTexture = Math.max(0, Math.min(100, settings.getInt("colourTexture", 50)));
-        TextView colourTextureLabel = label("Texture, NEW only: " + savedTexture + " % (0 = smooth and clean)", 16);
+        int savedTexture = Math.max(0, Math.min(100, settings.getInt("colourTexture", 100)));
+        TextView colourTextureLabel = label("Texture, NEW only: " + savedTexture + " % (lower = smoother, less grain)", 16);
         layout.addView(colourTextureLabel);
         colourTexture = new SeekBar(this); colourTexture.setMax(100); colourTexture.setProgress(savedTexture);
         colourTexture.setPadding(30, 24, 30, 24); layout.addView(colourTexture);
         colourTexture.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                colourTextureLabel.setText("Texture, NEW only: " + progress + " % (0 = smooth and clean)");
+                colourTextureLabel.setText("Texture, NEW only: " + progress + " % (lower = smoother, less grain)");
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { saveSettings(); applyColourSettings(); }

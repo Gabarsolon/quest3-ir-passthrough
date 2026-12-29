@@ -122,6 +122,8 @@ Optional, Quest 3 on v79 only. Two parts:
 starts the cameras at 1280×1024, so tracking stays broken after every reboot until
 Full-res setup has run; use `flash-switchable` instead.
 
+![Stock IR next to full-resolution IR](docs/images/ir-stock-vs-full.png)
+
 The replacement library (`tools/gammashim`) gives byte-identical output to the
 stock one for stock-size frames, bins 1280×1024 frames 2×2 for the trackers and
 writes the full-size frame for the IR app.
@@ -132,6 +134,8 @@ With the same camera firmware the app can run the colour cameras at full size:
 4160×3120 per eye instead of 2328×1748, at 24-25 pictures a second. Press
 **Full-size colour, NEW**; **Normal colour** goes back. All of it is in RAM and
 gone after a reboot. See [how it works and its limits](docs/full-size-colour.md).
+
+![Stock colour next to full-size colour](docs/images/colour-stock-vs-full.png)
 
 `python tools/quest_pictures.py` saves stock and full-size pictures of the IR and
 colour cameras on the PC, labelled and side by side.

@@ -70,7 +70,7 @@ text and texture readable.
 ## Settings
 
 `/dev/quest3-ir-session/headset/colour.json` is read while the decoder runs; the
-app writes it. `chipTexture` (app: Texture, 0.5 = 100 %) is the share of the
+app writes it. `chipTexture` (app: Texture, 0.5 = 100 %, the default) is the share of the
 fine detail that is kept although it may be noise. 0 gives a clean, smooth
 picture that also loses faint texture.
 

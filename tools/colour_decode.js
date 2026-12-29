@@ -72,7 +72,7 @@ const DEFAULTS = {
     chip: false,
     chipDetail: 2.8,       // that detail's strength
     chipEdges: 0,          // sharpening of the camera image's edges, 0 off
-    chipTexture: 0.25,     // share of the fine detail kept even where it may be noise, 0..0.5
+    chipTexture: 0.5,      // share of the fine detail kept even where it may be noise, 0..0.5
     debugSkip: 0,
     captureOnly: false,  // normal colour mode: decode nothing, only take pictures
     poseCopy: false,  // true: the old pose fix (a copy of the uniform block; panels judder)  // timing tests only: 1 keeps the camera's texture, 2 its pose block
