@@ -4,6 +4,22 @@ Replace Quest 3 system RGB passthrough with a live stereo feed from its
 infrared-sensitive tracking cameras. With an IR illuminator, this provides a
 monochrome view of the room in the dark.
 
+## Stock and full size compared
+
+Whole view on top, close-up of the small rows below. The stock close-ups are
+enlarged to the same size.
+
+**IR:** 512×640 against 1024×1280 ([setup](#full-resolution-12801024))
+
+![Stock IR next to full-resolution IR](docs/images/ir-stock-vs-full.png)
+
+**Colour:** 2328×1748 against 4160×3120, in a dim room. Crisper, with more grain
+([details](#full-size-colour-passthrough)).
+
+![Stock colour next to full-size colour](docs/images/colour-stock-vs-full.png)
+
+## Status
+
 This is a **firmware-specific prototype using temporary root and RAM hooks**.
 It runs in the shared system compositor; Virtual Desktop is not required.
 Normal system passthrough has been visually tested. Other applications and
@@ -122,8 +138,6 @@ Optional, Quest 3 on v79 only. Two parts:
 starts the cameras at 1280×1024, so tracking stays broken after every reboot until
 Full-res setup has run; use `flash-switchable` instead.
 
-![Stock IR next to full-resolution IR](docs/images/ir-stock-vs-full.png)
-
 The replacement library (`tools/gammashim`) gives byte-identical output to the
 stock one for stock-size frames, bins 1280×1024 frames 2×2 for the trackers and
 writes the full-size frame for the IR app.
@@ -134,8 +148,6 @@ With the same camera firmware the app can run the colour cameras at full size:
 4160×3120 per eye instead of 2328×1748, at 24-25 pictures a second. Press
 **Full-size colour, NEW**; **Normal colour** goes back. All of it is in RAM and
 gone after a reboot. See [how it works and its limits](docs/full-size-colour.md).
-
-![Stock colour next to full-size colour](docs/images/colour-stock-vs-full.png)
 
 `python tools/quest_pictures.py` saves stock and full-size pictures of the IR and
 colour cameras on the PC, labelled and side by side.
