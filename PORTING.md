@@ -15,7 +15,8 @@ Check your build with `adb shell getprop ro.build.version.incremental`.
 
 | Piece | File | Build-specific part |
 |---|---|---|
-| Build checks | `headset/controller.c` (`BUILD`), `MainActivity.java` (`CHECKS`), `tools/ir1280/ir1280.sh`, `tools/mcu1280.py` | the build string |
+| Build checks | `headset/controller.c` (`BUILD`), `MainActivity.java` (`CHECKS`), `tools/ir1280/ir1280.sh`, `tools/mcu1280.py`; on the PC `tools/system_passthrough.py`, `tools/headset_ir.py` | the build string |
+| Tracking mode switch (PC controller only, optional) | `tools/tracking_mode.js` | function offsets and object layout in the tracking service |
 | Compositor hook | `tools/system_passthrough.js`, `tools/system_passthrough.c` | `libtrackingserviceclients.so` + `0x66954` (historical head pose); passthrough shader uniform layout (offsets 2912…2968, block size 3184) |
 | IR buffer discovery | `headset/controller.c` (`buffers`) | 26 sensor-service dma-bufs of 327680 bytes, inode step 2, eyes split at 13 |
 | IR calibration | `headset/controller.c` (`calibration`), `headset/calibration.c` | `/persist/calibration/camera_calibration.json`, Fisheye62 model |
@@ -23,6 +24,7 @@ Check your build with `adb shell getprop ro.build.version.incremental`.
 | Full-res: sensor modules | `tools/ir1280/ir1280.sh` (`patch_module`) | raw-size fields at `0x1303`/`0x1307` |
 | Camera firmware (app) | `tools/ir1280/ir1280.sh` (`FW_*_SHA`, `mcu_image`), `tools/mcu_custom_init/` | absolute addresses in the MCU image, custom-init slots |
 | Full-size colour | `tools/ir1280/ir1280.sh` (`patch_colour_module`, `patch_tracking_lib`, `patch_raw_libs`, `patch_chip_*`) | byte offsets and SHA-256 of six camera and tracking files |
+| Full-size colour: raw frames | `headset/rawcolour.cpp`, `headset/rawcolour.h` | symbols of `libvrsensors-hidlwrapper.so`, two vtable slots, frame-set layout, raw buffer size |
 | Full-res: gamma library | `tools/gammashim/gammashim.cpp` | `GammaCorrection` object layout, exported symbols, curve tables |
 | Full-res: config fix | `tools/gammashim/gammashim.cpp` (`kBcclOff`, `kBcclHead`) | `buildCameraConfigurationList` at `0x8c940` in the sensor service |
 | Full-res: service recovery | `tools/ir1280/ir1280.sh` (`restart_stack`) | which services need a restart after the sensor service restarts |
@@ -249,11 +251,43 @@ SHA-256 and bind-mounted; the script stops when the stock file is a different on
   fails with them at boot leaves you without root to undo it.
 - **`camera.qcom.so`** (NEW version only): seven patches, listed with their purpose
   above `patch_chip_module`. Start with the OLD version, which does not need them.
+- **Raw frames** (both versions): `ir-rawcolour` (`headset/rawcolour.cpp`) is a client of
+  the sensor service, see the section below.
 - **Compositor**: the decoder replaces the 2328×1748 or 4160×3120 camera
   textures and uses the same uniform layout as the IR hook (section 1).
 
 Test the RAM steps first; a reboot clears them. If the camera service keeps
 crashing, reboot.
+
+### The raw frame reader
+
+`ir-rawcolour` calls Meta's `/system_ext/lib64/libvrsensors-hidlwrapper.so` and
+opens the camera system `color` with the purpose `cam2bridge`. It has no build check
+of its own. Check these on a new build:
+
+- **Exported symbols:** a missing one stops it with `dlsym <name>`. Compare the
+  `must(...)` names with `llvm-nm -D --defined-only` on your library. The
+  `ImageBuffer` constructor it interposes is a symbol of `libimagebuffer`; if that
+  one changed there is no `dlsym` error, only `0 raw buffers`.
+- **Vtable slots** of the stream object: 2 (`addTo`) and 5 (`setCallback`). Nothing
+  checks these, and a wrong slot calls the wrong function. Confirm them in Ghidra
+  before the first run.
+- **Stream list:** `getConfiguration` returns 120-byte entries that start with camera,
+  stream type, width, height, stride and format. The raw stream is type 2 and the
+  YUV stream type 13. The helper prints every entry, so compare them with your
+  camera sizes.
+- **Raw buffers:** RAW10, 4656×3496, 5840 bytes a row, 20418560 bytes in total. Other
+  values stop it with `not the tested layout`. The buffer is shown to the GPU as an
+  RGBA8 image of 1280×3988 (the same number of bytes). If the size changes, pick a new
+  view size and change it in `rawcolour.h` and `tools/colour_decode.c`, which repeats
+  these definitions.
+- **Frame sets:** records of 0x60 bytes from offset 8, with their count at `0x3c9`.
+  In a record: camera at 0x00, buffer index at 0x04, stream type at 0x08, exposure at
+  0x18, gain at 0x20, capture time at 0x40, publish time at 0x50. Nothing checks these.
+
+With `ir1280.sh colour-raw` active, run `ir-rawcolour --seconds 5 --detached` on its
+own first. It should print `RAW COLOUR READY`, then `stopped` with about 25 frame sets
+a second.
 
 ## 5. Testing checklist
 
