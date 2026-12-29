@@ -75,6 +75,7 @@ void glGetIntegerv(U key,int *out){
  *out=key==0x84e0?active:(key==0x8b8d?program:(key==0x8ca6?framebuffer:0));
 }
 static int integer(U key){int value;glGetIntegerv(key,&value);return value;}
+static Q now_ns(void){return 0;}
 void glGetBooleanv(U key,unsigned char *out){int i;for(i=0;i<4;i++)out[i]=1;}
 unsigned char glIsEnabled(U key){
  if(key>=0x3000&&key<0x3008){clip_queries++;return !!(clip_bits&(1U<<(key-0x3000)));}
@@ -98,6 +99,7 @@ void glViewport(int x,int y,int w,int h){viewport[0]=x;viewport[1]=y;viewport[2]
 void glColorMask(unsigned char r,unsigned char g,unsigned char b,unsigned char a){}
 void glPixelStorei(U key,int value){}
 void glUniform1i(int location,int value){}
+void glUniform4fv(int location,int count,const float *value){}
 void initialize_resources(void){
  control.clip_count=clip_support;control.ready=1;
  control.program=777;control.framebuffer=888;control.width=1280;control.height=960;
@@ -161,6 +163,7 @@ void *glFenceSync(U a,U b){return (void*)7;}
 void glDeleteBuffers(int n,const U *p){}
 void release_resources(void){releases++;}
 static void restore_direct_poses(void){}
+static void release_rings(void){}
 static int validate_pose_layout(U program){return 1;}
 static int begin_image_frame(Source *s,const int *v,const int *r,Q n){return 1;}
 static int read_native_pose(Source *s){return 1;}

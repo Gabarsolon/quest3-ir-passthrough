@@ -28,5 +28,5 @@ float resolveEdge(vec2 p) {
 }
 
 void main() {
-    color = vec4(clamp(resolveEdge(uv), 0.0, 1.0), 0.5, 0.5, 1.0);
+    color = irOutput(clamp(resolveEdge(uv), 0.0, 1.0));
 }

@@ -87,7 +87,7 @@ class ImagePoseTests(unittest.TestCase):
             return source[start:end]+'\n'
 
         # On image mode's path the buffer accessor has no write operation.
-        harness = source[:source.index('static Q now_ms')]
+        harness = source[:source.index('static Q now_ms')] + 'static void record_native(const float *rows){}\n'
         for name in ['integer(', 'fail(', 'multiply_quaternion(', 'image_pose_delta(', 'read_native_pose(', 'begin_image_frame(']:
             harness += function(name)
         harness += r'''

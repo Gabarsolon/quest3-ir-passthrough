@@ -36,11 +36,18 @@ def main():
     output = ROOT / 'build' / 'headset'
     classes = output / 'classes'; dex = output / 'dex'
     classes.mkdir(exist_ok=True); dex.mkdir(exist_ok=True)
-    hashes = {name: hashlib.sha256((output / name).read_bytes()).hexdigest() for name in ['ir-headset', 'irfeed']}
+    hashes = {name: hashlib.sha256((output / name).read_bytes()).hexdigest()
+              for name in ['ir-headset', 'irfeed', 'libgammashim.so', 'ir1280.sh', 'irshot', 'custom_init.bin',
+                           'ir-rawcolour']}
     info = output / 'BuildInfo.java'
     info.write_text('package com.gabarsolon.questir; final class BuildInfo {\n'
                     + f' static final String CONTROLLER_SHA256="{hashes["ir-headset"]}";\n'
-                    + f' static final String READER_SHA256="{hashes["irfeed"]}";\n' + '}\n', encoding='utf-8')
+                    + f' static final String READER_SHA256="{hashes["irfeed"]}";\n'
+                    + f' static final String SHIM_SHA256="{hashes["libgammashim.so"]}";\n'
+                    + f' static final String SETUP_SHA256="{hashes["ir1280.sh"]}";\n'
+                    + f' static final String SHOT_SHA256="{hashes["irshot"]}";\n'
+                    + f' static final String MCU_CODE_SHA256="{hashes["custom_init.bin"]}";\n'
+                    + f' static final String RAWCOLOUR_SHA256="{hashes["ir-rawcolour"]}";\n' + '}\n', encoding='utf-8')
     sources = sorted((ROOT / 'headset/app/src/com/gabarsolon/questir').glob('*.java'))
     run(java_bin / 'javac.exe', '-source', '8', '-target', '8', '-classpath', sdk / 'android.jar',
         '-d', classes, *sources, info)

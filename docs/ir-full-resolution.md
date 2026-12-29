@@ -189,6 +189,48 @@ One physical sensor has one hardware mode at a time, shared by tracking and the
 passthrough view, so "full res only for the view" is not possible without a
 software path that downscales a 640 copy for tracking.
 
+## Solved: bin in the sensor service (v1.1.0, 2026-12-27)
+
+The last paragraph above named the way out: keep one 1280×1024 sensor mode and
+make the 640×512 copy for tracking in software. That copy is made where the
+sensor service already converts RAW10 to 8-bit, in `libgammacorrection.so`:
+
+1. **MCU table, 9 values** (`tools/mcu1280.py`). The earlier 7-byte patch left
+   `0x3778=0x10` and `0x4509=0x80` at their binning values; with them the sensor
+   sent real pixels only on even lines (odd-line mean 8 against 108). Setting
+   both to `0x00`, as every full-size mode in the Linux `og01a1b`/`ov9282`
+   drivers does, gives all 1024 lines (even/odd means 105.5/105.5).
+2. **Sensor modules**: raw size 1280×1025 (1024 image lines + 1 embedded line).
+   With 1024 the front cameras deliver nothing.
+3. **Replacement `libgammacorrection.so`** (`tools/gammashim`). The stock
+   gamma step never scales: given 1280×1024 RAW10 and a 640×512 output buffer it
+   writes 1.31 MB into 327,680 bytes and the service crashes. The replacement
+   averages 2×2 (then the same curve) when the source holds 4× the
+   destination's pixels, is byte-identical to stock otherwise, and writes the
+   full-size frame to `/dev/quest3-ir-session/full/<buffer inode>.raw` plus a
+   completion index (`index.bin`). The compositor hook maps these files itself
+   (direct frames, no `irfeed`), and sleeps on the index's wake word (version 2),
+   which the library bumps and futex-wakes after each finished copy.
+4. **Reported size**: the service still reports the driver's 1280×1024 to the
+   trackers, which abort on the stride mismatch. The library patches
+   `buildCameraConfigurationList` (`0x8c940`) in memory to report 640×512.
+
+The `scale - intrinsicsScale` abort above does not happen: the trackers get
+640×512 frames and 640×512 configuration, exactly as with stock firmware.
+Measured after the change: 6DoF head tracking, hand tracking at 25 Hz, color
+passthrough at 50 fps, IR at 60 frames/s per eye at 1280×1024. The bin plus
+full-size copy costs about 1.1 ms per frame in the sensor service (NEON, exact
+table lookup through `tbl`).
+
+Restarting the sensor service needs three follow-ups on v79:
+`calibration_svr` may stay stopped, `mrsystemservice` must be restarted, and
+the compositor must be restarted so it asks for passthrough again.
+`tools/ir1280/ir1280.sh` does all of it.
+
+A standalone camera client was also tried (`docs/icameraprovider-client.md`):
+it gets the same shared 640×512 output as every other client, so it cannot
+give more resolution by itself.
+
 ## Reversibility and recovery
 
 * The bind-mounts are RAM only and vanish on reboot. No partition is written.

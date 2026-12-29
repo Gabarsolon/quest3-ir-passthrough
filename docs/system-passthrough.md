@@ -190,6 +190,22 @@ Readers map tracking buffers read-only. The system build omits the CPU RGBA
 rotation/conversion used by the separate PC viewer. The historical
 `.raw.rgba.seq` filename remains the publication counter even in mono-only mode.
 
+In the compositor the C module's own ingest thread reads new frames into the
+per-eye frame rings (it replaced the script's 2 ms timer). At 1280x1024 the
+headset controller starts no readers: the hook maps the sensor service's
+full-size copies and completion index (`tools/gammashim`) read-only and copies
+the newest finished frame straight into the ring, so each frame is copied once
+in the compositor instead of three times across irfeed, its file and the hook.
+The thread sleeps on the index's wake word, which the sensor service bumps and
+futex-wakes after each copy (index version 2; with an older library it checks
+every 2 ms). TinyCC has no atomics, so the seq-before-pixels and
+pixels-before-recheck ordering comes from a mutex release followed by an
+acquire (`full_fence`). The thread is joined on stop, on context loss and
+through `Script.bindWeak` on any unload. `ir-headset --test-cmodule PID` checks
+the thread, its wake and its join in a throwaway process. Frida 17.24.3 cannot
+load a precompiled CModule on Android ("binary loading is not yet supported on
+this platform"), so the module stays TinyCC-compiled.
+
 On this firmware, `trackingfidelityservice` provides a validated
 `TrackingFidelityTranslatorBase::applyMuxMode(unsigned char)` interface. The
 launcher discovers the worldTracking translator and its configured mode names

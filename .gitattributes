@@ -1,0 +1,2 @@
+# These run on the headset; CRLF breaks them.
+*.sh text eol=lf

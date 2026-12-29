@@ -38,9 +38,15 @@ final class AdbShell {
     private static final String TAG = "QuestIRAdb";
     private static final String HOST = "127.0.0.1";
     private static final int PORT = 5555;
-    private static final int CONNECT_TIMEOUT_MS = 5000;
+    private static final int CONNECT_TIMEOUT_MS = 3000;
+    // Banner and auth: adbd answers at once when root is live. Without root (or while
+    // Singularity restarts adbd) it may not answer at all; fail fast then, so the app
+    // stays responsive. Commands themselves may take up to READ_TIMEOUT_MS.
+    private static final int HANDSHAKE_TIMEOUT_MS = 4000;
     private static final int READ_TIMEOUT_MS = 60000;
-    private static final int MAX_DATA = 4096;
+    // Largest packet, announced to adbd in CNXN. It drops the connection without a word
+    // when a command (one OPEN packet) is longer; 4096 was too small for the colour modes.
+    private static final int MAX_DATA = 256 * 1024;
 
     private static final int AUTH_SIGNATURE = 2;
     private static final int AUTH_RSAPUBLICKEY = 3;
@@ -126,16 +132,26 @@ final class AdbShell {
     static Result exec(String command) throws Exception {
         Log.d(TAG, "exec: " + command);
         try { return exec("shell,v2,raw:" + command.replace('\n', ' '), true); }
+        catch (NotConnected noRoot) { throw noRoot; }  // retrying as plain shell cannot help
         catch (Exception v2) {
             Log.d(TAG, "shell_v2 attempt failed: " + v2);
             return exec("shell:" + command.replace('\n', ' '), false);
         }
     }
 
+    /** adbd did not take the connection: not listening, no answer, or the key refused. */
+    static final class NotConnected extends IOException {
+        NotConnected(String message) { super(message); }
+    }
+
     private static Result exec(String destination, boolean v2) throws Exception {
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(READ_TIMEOUT_MS);
+            try {
+                socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
+            } catch (IOException error) {
+                throw new NotConnected("adbd not reachable on " + HOST + ":" + PORT + " (" + error.getMessage() + ")");
+            }
+            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
             Log.d(TAG, "connected to " + HOST + ":" + PORT);
             OutputStream out = socket.getOutputStream();
@@ -146,7 +162,9 @@ final class AdbShell {
             writeMessage(out, "CNXN", 0x01000001, MAX_DATA, features);
             Log.d(TAG, "CNXN sent");
 
-            byte[] banner = readMessage(in);
+            byte[] banner;
+            try { banner = readMessage(in); }
+            catch (IOException error) { throw new NotConnected("adbd did not answer (" + error.getMessage() + ")"); }
             Log.d(TAG, "reply: " + command(banner) + " payload=" + new String(payload(banner), StandardCharsets.UTF_8));
             if ("AUTH".equals(command(banner))) {
                 byte[] token = payload(banner);
@@ -158,7 +176,7 @@ final class AdbShell {
                     writeMessage(out, "AUTH", AUTH_SIGNATURE, 0, sig);
                     next = readMessage(in);
                 } catch (IOException error) {
-                    throw new IOException("adb auth failed: " + error.getMessage());
+                    throw new NotConnected("adb auth failed: " + error.getMessage());
                 }
                 Log.d(TAG, "auth reply: " + command(next) + " arg0=" + arg0(next)
                         + " payload=" + next.length);
@@ -168,18 +186,24 @@ final class AdbShell {
                     byte[] keyLine = (Base64.getEncoder().encodeToString(pub)
                             + " questir@quest\u0000").getBytes(StandardCharsets.UTF_8);
                     writeMessage(out, "AUTH", AUTH_RSAPUBLICKEY, 0, keyLine);
-                    next = readMessage(in);
+                    try { next = readMessage(in); }
+                    catch (IOException error) { throw new NotConnected("adbd does not know this app's key; run Root setup"); }
                     Log.d(TAG, "after pubkey: " + command(next));
-                    if ("AUTH".equals(command(next))) throw new IOException("adb denied the bundled key");
+                    if ("AUTH".equals(command(next))) throw new NotConnected("adb denied the bundled key");
                 }
                 banner = next;
             }
-            if (!"CNXN".equals(command(banner))) throw new IOException("unexpected banner: " + command(banner));
+            if (!"CNXN".equals(command(banner))) throw new NotConnected("unexpected banner: " + command(banner));
+            socket.setSoTimeout(READ_TIMEOUT_MS);
 
             Log.d(TAG, "open: " + destination);
             final int localId = 1;
             // adb service strings are null-terminated.
-            writeMessage(out, "OPEN", localId, 0, (destination + "\u0000").getBytes(StandardCharsets.UTF_8));
+            byte[] service = (destination + "\u0000").getBytes(StandardCharsets.UTF_8);
+            int limit = Math.min(MAX_DATA, arg1(banner));
+            if (service.length > limit)
+                throw new IOException("command of " + service.length + " bytes is over adbd's limit of " + limit);
+            writeMessage(out, "OPEN", localId, 0, service);
 
             ByteArrayOutputStream stdout = new ByteArrayOutputStream();
             byte[] pending = new byte[0];   // undecoded shell_v2 bytes carried across WRTE frames
@@ -329,6 +353,10 @@ final class AdbShell {
     /** arg0 of a received packet (little-endian). */
     private static int arg0(byte[] frame) {
         return ByteBuffer.wrap(frame, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+    }
+
+    private static int arg1(byte[] frame) {
+        return ByteBuffer.wrap(frame, 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
     }
 
     private static byte[] payload(byte[] frame) {

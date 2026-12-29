@@ -2,6 +2,17 @@
  * write the brightest 640x512 mono8 buffer to <outpath> atomically.
  * Freestanding aarch64; raw syscalls only.
  * usage: irfeed <pid> <outpath> [fd...]
+ *
+ * Full-resolution mode: when the front cameras run in their native 1280x1024
+ * mode, the replacement libgammacorrection (tools/gammashim) also writes each
+ * frame at full size to /dev/quest3-ir-session/full/<dma-buf inode>.raw. If
+ * such a file exists for every given buffer, irfeed publishes those 1280x1024
+ * frames instead of the 640x512 buffers.
+ *
+ * The shim also keeps full/index.bin (layout in tools/gammashim/gammashim.cpp):
+ * a completion number, time and brightness per buffer. With it irfeed publishes
+ * each frame as soon as the shim finishes it, instead of scanning pixels for
+ * changes and waiting for them to settle.
  */
 typedef long i64;
 typedef unsigned long u64;
@@ -32,11 +43,13 @@ static i64 sys4(long n, long a, long b, long c, long d) { return sys6(n, a, b, c
 #define SYS_pidfd_open 434
 #define SYS_pidfd_getfd 438
 #define SYS_clock_gettime 113
+#define SYS_fstat 80
 #define AT_FDCWD (-100L)
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_CREAT 0100
 #define O_TRUNC 01000
+#define O_DIRECTORY 040000
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define MAP_SHARED 1
@@ -50,8 +63,33 @@ static i64 sys4(long n, long a, long b, long c, long d) { return sys6(n, a, b, c
 #define MAXF 64
 #define SZ 327680
 #define MAPLEN 327680          /* already page-aligned: 327680 = 80*4096 */
+#define FULL_SZ 1310720        /* 1280x1024 shadow frames, page-aligned */
+#define FULL_DIR "/dev/quest3-ir-session/full/"
+
+#ifdef IRFEED_RAW_ONLY
+typedef struct { unsigned long long inode, seq, done, score; } IxEntry;
+#endif
 
 static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+/* Median of about 4096 sampled pixels. In the dark the headset adds very short
+ * controller-tracking exposures (near black apart from lights). A bright light
+ * in view raises such a frame's total brightness, so it used to pass the
+ * dark-frame test and flash on screen; it does not move the median. */
+static unsigned frame_median(const unsigned char *m, long size) {
+    unsigned histogram[256];
+    unsigned long count = 0, sum = 0;
+    for (int i = 0; i < 256; i++) histogram[i] = 0;
+    long step = size / 4096;
+    if (step < 1) step = 1;
+    for (long j = 0; j < size; j += step) { histogram[m[j]]++; count++; }
+    for (int i = 0; i < 256; i++) { sum += histogram[i]; if (sum * 2 > count) return (unsigned)i; }
+    return 255;
+}
+/* Picture frames have a median of at least 12 once anything is lit; a frame
+ * under a third of their running median is a controller exposure. */
+static int controller_exposure(unsigned median, unsigned good) {
+    return good >= 12 && median * 3 < good;
+}
 static long pdec(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
 static void pw2(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
 static void pnum(long v) {
@@ -119,6 +157,7 @@ void start_c(long argc, char **argv) {
     i64 pidfd = sys2(SYS_pidfd_open, pid, 0);
 
     unsigned char *maps[MAXF];
+    unsigned long inodes[MAXF];
     for (long i = 0; i < nf; i++) {
         long tfd = pdec(argv[3 + i]);
         i64 fd = -1;
@@ -133,11 +172,134 @@ void start_c(long argc, char **argv) {
             p[m] = 0;
             fd = sys4(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0);
         }
-        if (fd < 0) { maps[i] = 0; continue; }
+        if (fd < 0) { maps[i] = 0; inodes[i] = 0; continue; }
+        unsigned long st[16];
+        inodes[i] = sys2(SYS_fstat, fd, (long)st) == 0 ? st[1] : 0;
         i64 b = sys6(SYS_mmap, 0, MAPLEN, PROT_READ, MAP_SHARED, fd, 0);
         maps[i] = (b < 0) ? 0 : (unsigned char *)b;
     }
     pw2("irfeed: pid="); pnum(pid); pw2(" fds="); pnum(nf); pw2("\n");
+
+    /* Full-resolution shadows, if the shim is publishing them. Wait up to 3 s
+     * for every buffer's shadow to appear (each one appears on its first frame). */
+    long sz = SZ;
+#ifdef IRFEED_RAW_ONLY
+    IxEntry *ix = 0;
+    long slot[MAXF];
+#endif
+    i64 dirfd = sys4(SYS_openat, AT_FDCWD, (long)FULL_DIR, O_RDONLY | O_DIRECTORY, 0);
+    if (dirfd >= 0) {
+        sys1(SYS_close, dirfd);
+        unsigned char *full[MAXF];
+        long found = 0;
+        for (long i = 0; i < nf; i++) full[i] = 0;
+        long wait[2] = {0, 100000000};
+        for (long tries = 0; tries < 30 && found < nf; tries++) {
+            for (long i = 0; i < nf; i++) {
+                if (full[i] || !inodes[i]) continue;
+                char p[96]; long m = 0;
+                for (long j = 0; FULL_DIR[j]; j++) p[m++] = FULL_DIR[j];
+                char d[24]; long t = 0; unsigned long v = inodes[i];
+                do { d[t++] = '0' + (v % 10); v /= 10; } while (v);
+                while (t) p[m++] = d[--t];
+                const char *e = ".raw"; for (long j = 0; e[j]; j++) p[m++] = e[j];
+                p[m] = 0;
+                i64 sfd = sys4(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0);
+                if (sfd < 0) continue;
+                unsigned long st[16];
+                if (sys2(SYS_fstat, sfd, (long)st) == 0 && (long)st[6] >= FULL_SZ) {
+                    i64 b = sys6(SYS_mmap, 0, FULL_SZ, PROT_READ, MAP_SHARED, sfd, 0);
+                    if (b >= 0) { full[i] = (unsigned char *)b; found++; }
+                }
+                sys1(SYS_close, sfd);
+            }
+            if (found < nf) sys6(SYS_nanosleep, (long)wait, 0, 0, 0, 0, 0);
+        }
+        if (found == nf) {
+            for (long i = 0; i < nf; i++) maps[i] = full[i];
+            sz = FULL_SZ;
+            rgba = 0; /* the rotated RGBA output is 640x512 only */
+            pw2("irfeed: full 1280x1024 shadows\n");
+#ifdef IRFEED_RAW_ONLY
+            i64 ifd = sys4(SYS_openat, AT_FDCWD, (long)FULL_DIR "index.bin", O_RDONLY, 0);
+            if (ifd >= 0) {
+                i64 b = sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_SHARED, ifd, 0);
+                sys1(SYS_close, ifd);
+                if (b >= 0 && *(unsigned int *)b == 0x31495347u) {
+                    IxEntry *e = (IxEntry *)(b + 16);
+                    long matched = 0;
+                    for (long tries = 0; tries < 20; tries++) {
+                        matched = 0;
+                        for (long i = 0; i < nf; i++) {
+                            slot[i] = -1;
+                            for (long j = 0; j < 64; j++)
+                                if (inodes[i] && __atomic_load_n(&e[j].inode, __ATOMIC_ACQUIRE) == inodes[i]) { slot[i] = j; break; }
+                            if (slot[i] >= 0) matched++;
+                        }
+                        if (matched == nf) break;
+                        sys6(SYS_nanosleep, (long)wait, 0, 0, 0, 0, 0);
+                    }
+                    if (matched == nf) { ix = e; pw2("irfeed: frame index\n"); }
+                    else { pw2("irfeed: frame index incomplete ("); pnum(matched); pw2("), scanning\n"); }
+                }
+            }
+#endif
+        } else {
+            pw2("irfeed: shadows incomplete ("); pnum(found); pw2("), using 640x512\n");
+        }
+    }
+#ifdef IRFEED_RAW_ONLY
+    if (ix) {
+        /* Publish the newest finished frame. The same seq before and after the
+         * copy means the shim did not start rewriting that buffer meanwhile. */
+        unsigned long long last[MAXF], good = 0;
+        long drop = 0, iters = 0, torn = 0;
+        long tick[2] = {0, 1000000};
+        for (long i = 0; i < nf; i++) last[i] = 0;
+        for (;;) {
+            long pick = -1; unsigned long long pseq = 0;
+            for (long i = 0; i < nf; i++) {
+                unsigned long long q = __atomic_load_n(&ix[slot[i]].seq, __ATOMIC_ACQUIRE);
+                if (!q || q == last[i]) continue;
+                last[i] = q;
+                if (q > pseq) { pseq = q; pick = i; }
+            }
+            if (pick < 0) { sys6(SYS_nanosleep, (long)tick, 0, 0, 0, 0, 0); continue; }
+            unsigned long long done = __atomic_load_n(&ix[slot[pick]].done, __ATOMIC_RELAXED);
+            /* hold-last-good, as in the scanning loop below: skip a controller
+             * exposure, but accept darkness that lasts ~1.6 s (40 frames). */
+            unsigned median = frame_median(maps[pick], sz);
+            if (controller_exposure(median, (unsigned)good) && drop < 40) { drop++; continue; }
+            drop = 0;
+            good = good ? (good * 7 + median) / 8 : median;
+            i64 ofd = sys4(SYS_openat, AT_FDCWD, (long)tmpp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (ofd < 0) continue;
+            long total = 0;
+            while (total < sz) {
+                i64 w = sys3(SYS_write, ofd, (long)(maps[pick] + total), sz - total);
+                if (w <= 0) break;
+                total += w;
+            }
+            sys1(SYS_close, ofd);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (total != sz || __atomic_load_n(&ix[slot[pick]].seq, __ATOMIC_ACQUIRE) != pseq) { torn++; continue; }
+            if (sys4(SYS_renameat, AT_FDCWD, (long)tmpp, AT_FDCWD, (long)outp) != 0) continue;
+            gseq++;
+            /* Shim's completion time (CLOCK_MONOTONIC), right after readout. */
+            unsigned long long stamp[2] = {gseq, done};
+            i64 stampfd = sys4(SYS_openat, AT_FDCWD, (long)stamp_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (stampfd >= 0) {
+                long written = sys3(SYS_write, stampfd, (long)stamp, 16);
+                sys1(SYS_close, stampfd);
+                if (written == 16) sys4(SYS_renameat, AT_FDCWD, (long)stamp_tmp, AT_FDCWD, (long)stamp_path);
+            }
+            i64 sfd = sys4(SYS_openat, AT_FDCWD, (long)rgs, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (sfd >= 0) { sys3(SYS_write, sfd, (long)&gseq, 8); sys1(SYS_close, sfd); }
+            if ((++iters % 300) == 0) { pw2("irfeed: frames="); pnum(iters); pw2(" torn="); pnum(torn); pw2("\n"); }
+        }
+    }
+#endif
+    long step = sz / 5120;
 
     /* timespec for 8ms sleep */
     long ts[2]; ts[0] = 0;
@@ -165,7 +327,7 @@ void start_c(long argc, char **argv) {
             unsigned char *m = maps[i];
             if (!m) continue;
             unsigned long s = 0;
-            for (long j = 0; j < SZ; j += 64) s += m[j];
+            for (long j = 0; j < sz; j += step) s += m[j];
 #ifdef IRFEED_RAW_ONLY
             /* Do not publish a DMA buffer while its sampled pixels still
              * change. One stable polling interval avoids treating partial
@@ -185,29 +347,29 @@ void start_c(long argc, char **argv) {
         }
         if (pick < 0) { sys6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0); continue; }
 
-        /* hold-last-good: if the freshly-arrived frame is a dark idle burst,
-         * keep the previous output instead of flashing black. Force accept
-         * after ~1.6s so a genuinely dark scene still comes through. */
-        if (good == 0 || ps > good) good = ps;
-        if (ps * 2 < good && drop < 200) {
+        /* hold-last-good: if the freshly-arrived frame is a controller
+         * exposure, keep the previous output instead of flashing black. Force
+         * accept after a while so a genuinely dark scene still comes through. */
+        unsigned median = frame_median(maps[pick], sz);
+        if (controller_exposure(median, (unsigned)good) && drop < 200) {
             drop++; iters++;
             sys6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
             continue;
         }
         drop = 0;
-        good = (good * 15 + ps) / 16;
+        good = good ? (good * 7 + median) / 8 : median;
 
         unsigned char *src = maps[pick];
         i64 ofd = sys4(SYS_openat, AT_FDCWD, (long)tmpp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (ofd >= 0) {
             long total = 0;
-            while (total < SZ) {
-                i64 w = sys3(SYS_write, ofd, (long)(src + total), SZ - total);
+            while (total < sz) {
+                i64 w = sys3(SYS_write, ofd, (long)(src + total), sz - total);
                 if (w <= 0) break;
                 total += w;
             }
             sys1(SYS_close, ofd);
-            if (total == SZ) {
+            if (total == sz) {
                 long renamed = sys4(SYS_renameat, AT_FDCWD, (long)tmpp, AT_FDCWD, (long)outp);
 #ifdef IRFEED_RAW_ONLY
                 if (renamed == 0) {

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -57,9 +58,17 @@ def main():
     output = ROOT / 'build' / 'headset'
     output.mkdir(parents=True, exist_ok=True)
     assets = dict(c='system_passthrough.c', contexts='system_contexts.c', js='system_passthrough.js',
-                  sgsr='vendor/sgsr1/mono.glsl', aa='ir_antialias.glsl', warp='ir_pose_warp.glsl', mode='tracking_mode.js')
+                  sgsr='vendor/sgsr1/mono.glsl', aa='ir_antialias.glsl', warp='ir_pose_warp.glsl', mode='tracking_mode.js',
+                  ipd='ipd_repair.js', cmtest='cmodule_test.js', colourc='colour_decode.c', colourjs='colour_decode.js')
     header = ''.join('static const char asset_' + name + '[] = ' + json.dumps(
         (ROOT / 'tools' / path).read_text(encoding='utf-8'), ensure_ascii=True) + ';\n' for name, path in assets.items())
+    # Names the compositor script passes to its C module (for --test-cmodule).
+    script = (ROOT / 'tools/system_passthrough.js').read_text(encoding='utf-8')
+    block = re.search(r'const imports = \{(.*?)\};', script, re.S).group(1)
+    names = set(re.findall(r'(\w+):', block))
+    for found in re.findall(r"for \(const name of \[(.*?)\]\)\s*imports\[name\]", script, re.S):
+        names |= set(re.findall(r"'(\w+)'", found))
+    header += 'static const char asset_cmodule_imports[] = ' + json.dumps(json.dumps(sorted(names))) + ';\n'
     (output / 'assets.h').write_text(header, encoding='utf-8')
     subprocess.run([str(compiler), '--target=aarch64-linux-android24', '-DANDROID', '-O2',
                     '-ffunction-sections', '-fdata-sections', '-Wall', '-Wextra',
@@ -70,7 +79,30 @@ def main():
                     '-Wl,--export-dynamic', '-Wl,--gc-sections', '-Wl,-z,max-page-size=16384', '-Wl,-s'], check=True)
     from system_passthrough import build_reader
     (output / 'irfeed').write_bytes(build_reader())
-    for name in ['ir-headset', 'irfeed']:
+    # Full-resolution IR, per-boot part: replacement libgammacorrection + its setup script.
+    subprocess.run([str(compiler.with_name('clang++.exe' if os.name == 'nt' else 'clang++')),
+                    '--target=aarch64-linux-android34', '-O3', '-std=c++17', '-fPIC', '-shared',
+                    '-fvisibility=hidden', '-fvisibility-inlines-hidden', '-static-libstdc++', '-Wall',
+                    '-Wl,-soname,libgammacorrection.so', '-Wl,--no-undefined', '-Wl,--exclude-libs,ALL', '-Wl,-s',
+                    str(ROOT / 'tools/gammashim/gammashim.cpp'), '-o', str(output / 'libgammashim.so'),
+                    '-llog', '-lm'], check=True)
+    subprocess.run([str(compiler), '--target=aarch64-linux-android24', '-O2', '-Wall', '-Wextra',
+                    str(ROOT / 'headset/irshot.c'), '-o', str(output / 'irshot'), '-lz', '-Wl,-s'], check=True)
+    # Raw colour helper (ir-headset --colour --raw starts it). The camera stack's
+    # client library calls OVR::Sensors::ImageBuffer's constructor, which the helper
+    # replaces, so it must be in the dynamic symbol table.
+    subprocess.run([str(compiler.with_name('clang++.exe' if os.name == 'nt' else 'clang++')),
+                    '--target=aarch64-linux-android34', '-O2', '-std=c++20', '-Wall', '-Wextra', '-static-libstdc++',
+                    '-Wl,--export-dynamic-symbol=_ZN3OVR7Sensors11ImageBufferC1EPK13native_handleS4_', '-Wl,-s',
+                    str(ROOT / 'headset/rawcolour.cpp'), '-o', str(output / 'ir-rawcolour'),
+                    '-ldl', '-lnativewindow'], check=True)
+    script = (ROOT / 'tools/ir1280/ir1280.sh').read_bytes().replace(b'\r\n', b'\n')
+    (output / 'ir1280.sh').write_bytes(script)
+    # The MCU's missing write_custom_init (our code only; ir1280.sh mcu-flash adds it
+    # to the headset's own syncboss.bin).
+    from mcu1280 import CUSTOM_CODE, IMX471_CODE, TIMING_CODE
+    (output / 'custom_init.bin').write_bytes(CUSTOM_CODE + IMX471_CODE + TIMING_CODE)
+    for name in ['ir-headset', 'irfeed', 'libgammashim.so', 'ir1280.sh', 'irshot', 'custom_init.bin', 'ir-rawcolour']:
         path = output / name
         print(f'{path}: {path.stat().st_size:,} bytes, SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}')
 

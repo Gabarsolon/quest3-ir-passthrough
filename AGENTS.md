@@ -5,6 +5,13 @@
 - Put new experiment binaries, frame files, and device logs in
   `/dev/quest3-ir-session` (tmpfs). Existing `/data/local/tmp` helper files survive
   reboot; temporary root and in-memory hooks do not.
+- The tracking cameras only stream when the headset is donned + awake; off-head
+  on a desk they are stopped and no dma-bufs exist. To make them stream without
+  wearing it, fake the proximity-close (donned) event, then wake:
+  `am broadcast -a com.oculus.vrpowermanager.prox_close` then
+  `input keyevent KEYCODE_WAKEUP`. `sys.hmt.mounted` is an output prop
+  (setprop does not stick); disabling the prox sensor only stops standby, it
+  does not fake donned.
 - Recheck the device build, process IDs, and camera buffer mapping for each boot.
   Saved fd lists are historical snapshots. All 13 buffers per eye were active in
   the October 25 session; excluding buffers reduced the delivered rate.

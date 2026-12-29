@@ -27,16 +27,16 @@ lag reports remain relevant; this is not a claim of perfect motion in every scen
 | Stage | Verified size / rate on the tested headset |
 |---|---|
 | Factory calibration for the front IR pair | 1280×1024 coordinates |
-| Image input actually read by this project | **640×512 per eye, about 60 distinct images/sec** |
+| Image input actually read by this project | **640×512 per eye, about 60 images/sec**; **1280×1024** with the full-resolution setup below |
 | Owned, calibrated remap texture | 1280×960 per eye; larger output does not add captured detail |
 | Preferred tested display timing | **120 Hz**, selected with `--display-refresh 120` |
 
-The OG01A1B sensor is rated for 1280×1024/120 FPS, but that is a hardware
-specification, not an unlocked Quest mode. The live HAL and the shipped sensor
-module currently expose only a 640×513 RAW mode for this pair; the exported
-image is 640×512. **No existing full-resolution IR stream was found.** See the
-[resolution investigation](docs/ir-resolution.md) and
-[recorded evidence](evidence/ir-resolution-2026-10-25.json).
+Stock firmware runs the front IR pair (OmniVision OG01A1B) binned to 640×513.
+**Full resolution, 1280×1024 per eye, works since v1.1.0** with hand and head
+tracking intact: the camera MCU firmware is patched once, and a per-boot
+RAM setup bins the frames back to 640×512 for the trackers while the IR view
+gets every pixel. See [Full resolution](#full-resolution-12801024),
+[how it was found](docs/ir-full-resolution.md) and [PORTING.md](PORTING.md).
 
 The default `--pose-method image` corrects our IR pixels while leaving native
 camera/menu uniform buffers untouched. Each eye holds one IR capture across its
@@ -46,8 +46,8 @@ and remain diagnostic options.
 ## Run
 
 The **Quest IR** headset app runs the controller locally after temporary root
-is established. Download the APK from
-[v0.2.0-preview.1](https://github.com/Gabarsolon/quest3-ir-passthrough/releases/tag/v0.2.0-preview.1),
+is established. Download the APK from the
+[latest release](https://github.com/Gabarsolon/quest3-ir-passthrough/releases/latest),
 then open **Quest IR** under Unknown Sources and select **Start IR**. See
 [headset-only operation](docs/headset-controller.md) for controls, RAM scope,
 and current validation limits. The user confirmed the corrected headset build
@@ -102,6 +102,40 @@ silently replaced. To restore temporary root over USB, use
 `tools/root_ionstack.ps1`; after success it enables Wi-Fi and requests existing
 paired Wireless debugging. Accept the network approval popup when shown.
 
+## Full resolution (1280×1024)
+
+Optional, Quest 3 on v79 only. Two parts:
+
+1. **Once per headset: Flash camera firmware** in the Quest IR app. The app builds
+   the image from the headset's own `/odm/firmware/syncboss.bin`, checks it byte
+   for byte and flashes it through the kernel's updater, which does not write the
+   protected bootloader pages. It stays across reboots. **Restore stock camera
+   firmware** flashes the headset's own stock image back. After a normal boot
+   the cameras start like stock, so tracking works without root.
+2. **After every reboot: Full-res setup** in the app (or
+   `tools/ir1280/ir1280.sh setup` as root). It switches the front cameras to
+   1280×1024 and bind-mounts patched copies of their two sensor-module files and a
+   replacement `libgammacorrection.so` (RAM only), restarts the sensor stack and
+   brings passthrough back. The view goes dark for up to a minute.
+
+`tools/mcu1280.py` does the flash from a PC. Its older `flash` command always
+starts the cameras at 1280×1024, so tracking stays broken after every reboot until
+Full-res setup has run; use `flash-switchable` instead.
+
+The replacement library (`tools/gammashim`) gives byte-identical output to the
+stock one for stock-size frames, bins 1280×1024 frames 2×2 for the trackers and
+writes the full-size frame for the IR app.
+
+## Full-size colour passthrough
+
+With the same camera firmware the app can run the colour cameras at full size:
+4160×3120 per eye instead of 2328×1748, at 24-25 pictures a second. Press
+**Full-size colour, NEW**; **Normal colour** goes back. All of it is in RAM and
+gone after a reboot. See [how it works and its limits](docs/full-size-colour.md).
+
+`python tools/quest_pictures.py` saves stock and full-size pictures of the IR and
+colour cameras on the PC, labelled and side by side.
+
 ## Options and cleanup
 
 - **Display:** `--display-refresh 120` improves frame spacing for the 60 Hz IR
@@ -109,15 +143,25 @@ paired Wireless debugging. Accept the network approval popup when shown.
   native display settings. The exact prior override is restored on normal stop
   or startup failure; after a forced host termination or lost connection, reboot
   clears the nonpersistent override.
+- **Live settings:** while IR runs, `ir-headset --set brightness|filter|refresh|denoise|match|pose-age|frame-select <value>`
+  changes a setting at once; the app's controls use this. `refresh 0` restores the
+  previous display rate.
+- **Denoise and brightness match:** `--denoise off|low|medium|high` (default off) and
+  `--brightness-match on|off` (default on). A camera-space pre-pass matches every
+  frame to a running brightness distribution (the cameras alternate exposures),
+  then applies an edge-preserving spatial filter (weights max(0, T - |difference|),
+  T from the measured noise). No blending between frames (it flickered in the
+  headset), and no table lookups inside the filter loop: the pass runs inside the
+  compositor's frame, and a slow pass makes it miss its deadline (black blocks).
 - **Filtering:** linear is the default, with AA off. `--filter cubic` and
   `--filter sgsr` are optional for each run. The previously accepted enhancement
   combination was `--filter sgsr --sgsr-sharpness 1.0 --aa edge`; it has not been
-  revalidated with every later rendering change. Options are not remembered.
+  revalidated with every later rendering change. The app remembers its options.
 - **Resolution:** `--output-size` changes the remap texture, not the camera
-  input. It cannot select a 1280×1024 capture stream.
+  input. For 1280×1024 capture see [Full resolution](#full-resolution-12801024).
 - **RAM scope:** new headset binaries, frames, and logs stay in tmpfs under
-  `/dev/quest3-ir-session`. No firmware flashing, bootloader unlock, persistent
-  root, or boot/system/vendor/odm partition writes are performed. Existing
+  `/dev/quest3-ir-session`. Apart from the optional camera firmware flash there is
+  no firmware flashing, bootloader unlock, persistent root, or boot/system/vendor/odm partition writes are performed. Existing
   `/data/local/tmp` root helpers survive reboot.
 
 See [system passthrough](docs/system-passthrough.md) for recovery, timing
@@ -130,6 +174,7 @@ measurements, and the current geometry/translation limits.
 | [System passthrough](docs/system-passthrough.md) | Maintained launcher, rendering methods, options, cleanup |
 | [IR resolution](docs/ir-resolution.md) | Sensor specification versus live modes; full-resolution investigation |
 | [Full resolution (1280×1024)](docs/ir-full-resolution.md) | Driving the OG01A1B at native 1280×1024 via the SyncBoss MCU: register table, SPL CRC, flash procedure, the tracking-scale blocker, recovery |
+| [Full-size colour](docs/full-size-colour.md) | Colour cameras at 4656×3496: the pink picture, chip colour, the decoder, limits |
 | [Session notes](docs/session-2026-10-25.md) | Chronological experiments, failures, measurements, visual feedback |
 | [IR camera mapping](docs/ir-camera-mapping.md) | Physical eye mapping and DMA buffers; fd/PID examples are historical |
 | [Live IR feed](docs/live-ir-feed.md) | Earlier PC reader/viewer work |
@@ -155,8 +200,8 @@ PowerShell terminal, choose an unused tag and first write matching notes in
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\publish_github.ps1 -Tag v0.2.0-preview.2
 ```
 
-The current published prototype is `v0.2.0-preview.1`; its
-[release notes](docs/releases/v0.2.0-preview.1.md) describe the headset app and limits.
+The current release is `v1.1.0`; its [release notes](docs/releases/v1.1.0.md)
+list the features and known problems.
 The script loads `docs/releases/<tag>.md` and does not replace a tag
 that points elsewhere. `-DryRun` checks local prerequisites without network
 access; publishing offers GitHub login if needed. It does not access the headset.
