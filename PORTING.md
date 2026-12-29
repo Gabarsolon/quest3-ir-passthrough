@@ -279,8 +279,9 @@ of its own. Check these on a new build:
 - **Raw buffers:** RAW10, 4656×3496, 5840 bytes a row, 20418560 bytes in total. Other
   values stop it with `not the tested layout`. The buffer is shown to the GPU as an
   RGBA8 image of 1280×3988 (the same number of bytes). If the size changes, pick a new
-  view size and change it in `rawcolour.h` and `tools/colour_decode.c`, which repeats
-  these definitions.
+  view size and change it in `rawcolour.h`. The decoder has the numbers written out:
+  search `tools/colour_decode.js` for 1280, 3988, 5840, 4656 and 3496, and
+  `tools/colour_decode.c` for `RAW_W`, `RAW_H` and `BIN_W`.
 - **Frame sets:** records of 0x60 bytes from offset 8, with their count at `0x3c9`.
   In a record: camera at 0x00, buffer index at 0x04, stream type at 0x08, exposure at
   0x18, gain at 0x20, capture time at 0x40, publish time at 0x50. Nothing checks these.
