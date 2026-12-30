@@ -56,6 +56,31 @@ text and texture readable.
    compositor. It makes our image on the GPU in a separate low-priority context
    and binds it in place of the camera's. Camera buffers are only read.
 
+## Colour from several frames
+
+One raw frame holds red and blue only on every other 2×2 block, so small coloured
+things come out pale, with false colours around them. Head motion shifts the sensor's
+pattern over the scene from one frame to the next, and several frames together fill
+the gaps. Cameras with "pixel shift" do the same. `frames` in `colour.json` (app:
+**Sharper colour from several frames**, NEW only, off by default) does this for the
+middle of the view, about 64° each way:
+
+1. Find out where each part of the picture was in the last frame (Lucas-Kanade on
+   brightness, coarse to fine).
+2. Move the colour gathered so far to its new place. Where something else is there
+   now, such as a hand, start again.
+3. Subtract that colour from the new raw frame. If it is right, plain brightness is left;
+   a leftover colour pattern is the error. A trained 4×4 filter turns it into a correction.
+4. Show the result in the chip's look (its matrix and tone curve were fitted on paired
+   frames). The chip's own colour stays the measure for large areas, and is used wherever
+   the difference is no more than noise.
+
+On two recordings with a worn headset, an early version had 31 to 42 % less visible colour
+error (S-CIELAB) on coloured things than one frame, measured against a picture merged from
+other frames. The faster version in the app scores a little lower. With a headset lying
+still there is nothing to gain. It costs about 5.5 ms of GPU time per picture and eye: GPU
+load went from 48 to 73 % at 90 Hz. The code is `MF*` in `tools/colour_decode.js`.
+
 ## Drawing without judder
 
 - The compositor draws a frame in two halves. A new image is only swapped in
@@ -72,17 +97,25 @@ text and texture readable.
 `/dev/quest3-ir-session/headset/colour.json` is read while the decoder runs; the
 app writes it. `chipTexture` (app: Texture, 0.5 = 100 %, the default) is the share of the
 fine detail that is kept although it may be noise. 0 gives a clean, smooth
-picture that also loses faint texture.
+picture that also loses faint texture. `chipDetail` (app: Detail boost, 0 to 3) is the
+strength of the fine detail, `frames` the colour from several frames, `grey` black and
+white (about 4 points less GPU load than NEW), and `cameraView` shows the camera's own
+picture, which is pink in the OLD mode.
 
 ## Limits
 
 - Tested on one headset, mostly in a dim room.
 - The headset gets warm. The app shows temperatures; it does not switch the mode
   off by itself.
-- Combining the colour of several frames could give finer colour. Not built.
+- Colour at the full 4656×3496 is not reached. The chip has no block that could make it
+  (Qualcomm's hardware remosaic sits in the SFE, and this chip's clock controller and bus
+  list have none), and one frame does not hold it.
 
 ## Comparison pictures on the PC
 
 `python tools/quest_pictures.py` saves both IR sizes and both colour sizes of one
 eye, labelled and side by side. `--mode new|old` picks the version, `--eye
 right` the other eye. Labels and side-by-side pictures need `pip install pillow`.
+
+`python tools/quest_picture.py` saves what passthrough shows right now, in whatever mode
+is running.

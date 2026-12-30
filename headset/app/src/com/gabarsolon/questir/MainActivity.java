@@ -25,7 +25,7 @@ public class MainActivity extends Activity {
     private final AtomicBoolean busy = new AtomicBoolean();     // a status poll or a live setting is running
     private final AtomicBoolean acting = new AtomicBoolean();   // a button's action is queued or running
     private TextView state, detail;
-    private SeekBar brightness, colourBrightness, colourTexture;
+    private SeekBar brightness, colourBrightness, colourTexture, colourDetail;
     private static final String[] LEVELS = {"off", "low", "medium", "high"};
     private boolean removeDots = false;  // full-size colour: average the dot pattern away (softer)
     private int colourDenoise = 0, colourNoise = 0, colourTemporal = 0;  // full-size colour denoisers: LEVELS
@@ -36,7 +36,7 @@ public class MainActivity extends Activity {
     private static final String[] LOOK_NAMES = {"Camera's grey", "Night vision (green)", "Amber", "Cold blue", "Sepia", "Heat", "Custom colour"};
     private static final String[] LOOK_VALUES = {"grey", "night", "amber", "blue", "sepia", "heat", null};
     private Spinner filter, denoise;
-    private CheckBox display, aa, match;
+    private CheckBox display, aa, match, fineLooks, colourFrames;
     private boolean resumed;
     private SharedPreferences settings;
     private String lastSetupLine = "", lastFirmwareLine = "";
@@ -47,8 +47,19 @@ public class MainActivity extends Activity {
     private LinearLayout columns;
     private Button pictureButton;
     private TextView heat;
-    private Button refreshRate, pinkView;
-    private boolean pink;  // full size: show the camera's own image; not saved
+    private Button refreshRate;
+    /* The colour modes: name, the camera setup it runs on (ir1280.sh), button text. Two modes on
+     * one setup change over live; any other change restarts the sensors. */
+    private static final String[][] MODES = {
+            {"new", "colour-chip", "Full-size colour, NEW (colour from the camera chip)"},
+            {"grey", "colour-chip", "Full-size black and white (less GPU work than NEW)"},
+            {"old", "colour-raw", "Full-size colour, OLD (all worked out by the GPU)"},
+            {"pink", "colour-raw", "Full-size pink view (camera image as it is, least GPU work)"},
+            {"normal", "colour-normal", "Normal colour (2328×1748, stock)"}};
+    private final Button[] modeButtons = new Button[MODES.length];
+    private String mode = "";  // the full-size mode that runs, from the status poll; empty = none
+    /* The settings below the mode buttons, each with the modes it does something in. */
+    private final java.util.Map<View, String> modeViews = new java.util.LinkedHashMap<>();
     private String remoteJob;            // what the headset is busy with, from the status poll; null = nothing
     private boolean remoteScript;        // a script does it (else the controller is starting or stopping)
     private long loadingSince, holdUntil;
@@ -136,6 +147,8 @@ public class MainActivity extends Activity {
         select(denoise, settings.getString("denoise", "off"));
         match = new CheckBox(this); match.setText("Even out frame brightness (removes shimmer)"); match.setChecked(settings.getBoolean("match", true));
         match.setTextColor(Color.WHITE); layout.addView(match);
+        fineLooks = new CheckBox(this); fineLooks.setText("Finer colour for the looks (more GPU work; full-res IR)"); fineLooks.setChecked(settings.getBoolean("fineLooks", true));
+        fineLooks.setTextColor(Color.WHITE); layout.addView(fineLooks);
         aa = new CheckBox(this); aa.setText("Edge anti-aliasing"); aa.setChecked(settings.getBoolean("aa", false));
         aa.setTextColor(Color.WHITE); layout.addView(aa);
         display = new CheckBox(this); display.setText("120 Hz display (camera remains about 60 FPS)");
@@ -150,6 +163,7 @@ public class MainActivity extends Activity {
             }
             @Override public void onNothingSelected(AdapterView<?> parent) { }
         });
+        fineLooks.setOnCheckedChangeListener((box, checked) -> live("fine-looks", checked ? "on" : "off"));
         match.setOnCheckedChangeListener((box, checked) -> live("match", checked ? "on" : "off"));
         brightness.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -171,38 +185,54 @@ public class MainActivity extends Activity {
         aa.setOnCheckedChangeListener((box, checked) -> restartIfRunning());
         layout = right;
         layout.addView(section("Colour passthrough (RGB cameras)"));
-        Button colourNew = new Button(this); colourNew.setText("Full-size colour, NEW (colour from the camera chip)"); layout.addView(colourNew);
-        colourNew.setOnClickListener(v -> switchColour("colour-chip"));
-        Button colourOld = new Button(this); colourOld.setText("Full-size colour, OLD (all worked out by the GPU)"); layout.addView(colourOld);
-        colourOld.setOnClickListener(v -> switchColour("colour-raw"));
-        Button colourNormal = new Button(this); colourNormal.setText("Normal colour (2328×1748, stock)"); layout.addView(colourNormal);
-        colourNormal.setOnClickListener(v -> switchColour("colour-normal"));
+        for (int i = 0; i < MODES.length; i++) {
+            String[] entry = MODES[i];
+            modeButtons[i] = new Button(this); layout.addView(modeButtons[i]);
+            modeButtons[i].setOnClickListener(v -> switchColour(entry));
+        }
+        TextView noSettings = label("Sliders for a full-size mode appear here while it runs.", 14);
+        layout.addView(noSettings); modeViews.put(noSettings, "none pink");
         int savedColourBrightness = Math.max(100, Math.min(400, settings.getInt("colourLevel", 100)));
-        TextView colourBrightnessLabel = label(String.format(Locale.ROOT, "Full-size colour brightness: %.2f (1.00 = like normal colour)", savedColourBrightness / 100.0), 16);
+        TextView colourBrightnessLabel = label(String.format(Locale.ROOT, "Brightness: %.2f (1.00 = like normal colour)", savedColourBrightness / 100.0), 16);
         layout.addView(colourBrightnessLabel);
         /* 1.00 (the camera's own levels) to 4.00; applies live while full-size colour runs. */
         colourBrightness = new SeekBar(this); colourBrightness.setMax(300); colourBrightness.setProgress(savedColourBrightness - 100);
         colourBrightness.setPadding(30, 24, 30, 24); layout.addView(colourBrightness);
         colourBrightness.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                colourBrightnessLabel.setText(String.format(Locale.ROOT, "Full-size colour brightness: %.2f (1.00 = like normal colour)", (progress + 100) / 100.0));
+                colourBrightnessLabel.setText(String.format(Locale.ROOT, "Brightness: %.2f (1.00 = like normal colour)", (progress + 100) / 100.0));
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { saveSettings(); applyColourSettings(); }
         });
         /* Fine detail the NEW mode keeps although it may be noise (chipTexture, 0.5 = 100 %); applies live. */
         int savedTexture = Math.max(0, Math.min(100, settings.getInt("colourTexture", 100)));
-        TextView colourTextureLabel = label("Texture, NEW only: " + savedTexture + " % (lower = smoother, less grain)", 16);
+        TextView colourTextureLabel = label("Texture: " + savedTexture + " % (lower = smoother, less grain)", 16);
         layout.addView(colourTextureLabel);
         colourTexture = new SeekBar(this); colourTexture.setMax(100); colourTexture.setProgress(savedTexture);
         colourTexture.setPadding(30, 24, 30, 24); layout.addView(colourTexture);
         colourTexture.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                colourTextureLabel.setText("Texture, NEW only: " + progress + " % (lower = smoother, less grain)");
+                colourTextureLabel.setText("Texture: " + progress + " % (lower = smoother, less grain)");
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { saveSettings(); applyColourSettings(); }
         });
+        /* Strength of the raw frames' fine detail in the NEW mode (chipDetail, in tenths); applies live. */
+        int savedDetail = Math.max(0, Math.min(30, settings.getInt("colourDetail", 28)));
+        TextView colourDetailLabel = label(detailText(savedDetail), 16);
+        layout.addView(colourDetailLabel);
+        colourDetail = new SeekBar(this); colourDetail.setMax(30); colourDetail.setProgress(savedDetail);
+        colourDetail.setPadding(30, 24, 30, 24); layout.addView(colourDetail);
+        colourDetail.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { colourDetailLabel.setText(detailText(progress)); }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { saveSettings(); applyColourSettings(); }
+        });
+        /* Colour detail from several frames (frames in colour.json); applies live. */
+        colourFrames = new CheckBox(this); colourFrames.setText("Sharper colour from several frames (middle of the view; more GPU work)");
+        colourFrames.setChecked(settings.getBoolean("colourFrames", false)); layout.addView(colourFrames);
+        colourFrames.setOnCheckedChangeListener((box, on) -> { saveSettings(); applyColourSettings(); });
         /* Full-size colour denoisers, each off/low/medium/high; they apply live. */
         colourDenoise = Math.max(0, Math.min(3, settings.getInt("grain", 2)));
         colourNoise = Math.max(0, Math.min(3, settings.getInt("speckle", 2)));
@@ -230,21 +260,26 @@ public class MainActivity extends Activity {
         });
         removeDots = settings.getBoolean("removeDots", false);
         Button dots = new Button(this); layout.addView(dots);
-        dots.setText("Remove dots, OLD only (softer picture): " + (removeDots ? "on" : "off"));
+        dots.setText("Remove dots (softer picture): " + (removeDots ? "on" : "off"));
         dots.setOnClickListener(v -> {
             removeDots = !removeDots;
-            dots.setText("Remove dots, OLD only (softer picture): " + (removeDots ? "on" : "off"));
+            dots.setText("Remove dots (softer picture): " + (removeDots ? "on" : "off"));
             saveSettings(); applyColourSettings();
         });
-        pinkView = new Button(this); layout.addView(pinkView);
-        setPink(false);
-        pinkView.setOnClickListener(v -> { setPink(!pink); applyColourSettings(); });
+        for (View each : new View[] {colourBrightnessLabel, colourBrightness}) modeViews.put(each, "new grey old");
+        for (View each : new View[] {colourTextureLabel, colourTexture, colourDetailLabel, colourDetail}) modeViews.put(each, "new grey");
+        for (View each : new View[] {denoise, chroma, temporal}) modeViews.put(each, "new old");
+        modeViews.put(dots, "old");
+        modeViews.put(colourFrames, "new");
+        showMode("");
         refreshRate = new Button(this); layout.addView(refreshRate);
         showRefreshRate("");
         refreshRate.setOnClickListener(v -> cycleRefreshRate());
         layout.addView(label("NEW: the camera chip makes the colour and only fine detail comes from the full-size frames; no "
                 + "pink, hardly any dots, less GPU load. OLD: the GPU makes everything from the full-size frames. "
-                + "Both show 4160×3120 at 25 fps. Full size needs the camera firmware below. Each switch restarts the sensors: the view goes dark "
+                + "Pink view: the camera's own image, sharp but with the wrong colours. Black and white: NEW without colour and denoisers. "
+                + "NEW and black and white change over at once, and so do OLD and pink. "
+                + "All show 4160×3120 at 25 fps. Full size needs the camera firmware below. Every other switch restarts the sensors: the view goes dark "
                 + "for about a minute. Brightness 1.00 looks like normal colour; higher also "
                 + "shows more grain. Grain denoise smooths fine grain; colour speckle smoothing "
                 + "removes coloured dots; temporal denoise averages frames where nothing moves (it can leave "
@@ -438,6 +473,10 @@ public class MainActivity extends Activity {
     private static final String JOBS = "ps -A -o ARGS | sed -nE "
             + "'s/^sh [^ ]*ir1280[.]sh (setup|colour|compare|picture|mcu-flash|mcu-restore).*/\\1/p; "
             + "s/^sh -c .*ir1280[.]sh colour-.*/start/p' | tr '\\n' ' '";
+    /* The full-size mode that runs (a name from MODES), or nothing: from the decoder's arguments and settings.. ps leaves out the program's folder. */
+    private static final String COLOUR_MODE = "d=$(ps -A -o ARGS | grep -E '^([^ ]*/)?ir-headset --colour --raw' | head -n 1); f=" + BASE + "/colour.json; "
+            + "case \"$d\" in *--chip*) if grep -q '\"grey\":true' $f; then echo grey; else echo new; fi;; "
+            + "?*) if grep -q '\"cameraView\":true' $f; then echo pink; else echo old; fi;; esac 2>/dev/null";
     /* Degrees C: surface, battery, GPU chip (its hottest sensor); then the GPU's load. */
     private static final String HEAT = "s=0; b=0; g=0; for z in /sys/class/thermal/thermal_zone*; do read t < $z/type; case $t in "
             + "surf-virt-usr) read s < $z/temp;; battery) read b < $z/temp;; "
@@ -526,53 +565,65 @@ public class MainActivity extends Activity {
      *  colour-chip: the camera chip delivers true colour at 2328×1748 and the controller adds the fine detail of the
      *  sensor's raw frames in the compositor (ir-headset --colour --raw --chip, which starts ir-rawcolour).
      *  colour-raw: the chip's colour is wrong (pink), so the controller makes the whole picture from the raw frames
-     *  (--colour --raw). The switch back stops the decoder first (ir1280.sh stops any controller). */
-    private void switchColour(String mode) {
-        boolean full = !mode.equals("colour-normal"), chip = mode.equals("colour-chip");
-        setPink(false);
-        String colourSettings = colourSettingsCommand();
+     *  (--colour --raw); "pink" shows the camera image untouched. The switch back stops the decoder first (ir1280.sh stops any controller). */
+    private void switchColour(String[] entry) {
+        String name = entry[0], setup = entry[1], other = "";
+        boolean full = !name.equals("normal"), chip = setup.equals("colour-chip");
+        for (String[] each : MODES) if (each != entry && each[1].equals(setup)) other = each[0];
+        String colourSettings = colourSettingsCommand(name);
+        // The other mode on the same camera setup runs, with this app's decoder: only its settings change.
+        String live = other.isEmpty() ? "" : "if [ \"$(" + COLOUR_MODE + ")\" = " + other + " ] && [ \"$(sha256sum " + BASE + "/ir-headset | cut -c1-64)\" = "
+                + BuildInfo.CONTROLLER_SHA256 + " ]; then " + colourSettings + "echo live; exit 0; fi; ";
         task(() -> {
             // A running decoder stops first.
             String decoder = BASE + "/ir-headset --stop >/dev/null 2>&1; i=0; while [ $i -lt 30 ] && ! " + BASE
                     + "/ir-headset --status | grep -q '\"status\":\"stopped\"'; do sleep 0.5; i=$((i + 1)); done; "
-                    + "sh " + BASE + "/ir1280.sh " + mode + " && TMPDIR=" + BASE + " "
+                    + "sh " + BASE + "/ir1280.sh " + setup + " && TMPDIR=" + BASE + " "
                     + BASE + "/ir-headset --colour --raw " + (chip ? "--chip " : "") + ">" + BASE + "/controller.log 2>&1";
             String command = CHECKS
                     + "if [ -x " + BASE + "/ir-headset ]; then s=$(" + BASE + "/ir-headset --status); case \"$s\" in "
                     + "*'\"status\":\"stopped\"'*) ;; "
                     + "*'\"mode\":\"colour\"'*) ;; "
-                    + "*) echo 'Stop IR before switching the colour cameras'; exit 1;; esac; fi; "
+                    + "*) echo 'Stop IR before switching the colour cameras'; exit 1;; esac; fi; " + live
                     + "mkdir -p " + BASE + " && chmod 0700 " + BASE + " || { echo " + quote("Could not create " + BASE) + "; exit 1; }; "
                     + stage("ir1280.sh", BuildInfo.SETUP_SHA256) + (full ? stage("ir-headset", BuildInfo.CONTROLLER_SHA256)
                     + stage("ir-rawcolour", BuildInfo.RAWCOLOUR_SHA256) : "") + colourSettings
                     + "echo 'Colour cameras: starting…' > " + BASE + "/ir1280.log; "
                     + (full ? "setsid sh -c " + quote(decoder) : "setsid sh " + BASE + "/ir1280.sh colour-normal")
                     + " </dev/null >>" + BASE + "/ir1280.log 2>&1 &";
-            root(MainActivity.this, command);
+            if (root(MainActivity.this, command).trim().endsWith("live")) return "Changed at once; the sensors did not restart.";
             return (full ? "Switching the colour cameras to full size; the colour decoder starts after the switch."
                          : "Switching the colour cameras back to stock.")
                     + " The view goes dark for a few seconds while the sensors restart.";
         });
     }
     /** Writes the colour decoder's settings (BASE/colour.json); a running decoder picks them up at once. */
-    private void setPink(boolean on) {
-        pink = on;
-        pinkView.setText("Camera image only (pink in OLD): " + (on ? "on" : "off"));
+    /** Marks the running mode's button and shows only the settings that do something in it. */
+    private void showMode(String name) {
+        mode = name;
+        for (int i = 0; i < MODES.length; i++) modeButtons[i].setText((MODES[i][0].equals(name) ? "✓ " : "") + MODES[i][2]);
+        String shown = name.isEmpty() ? "none" : name;
+        for (java.util.Map.Entry<View, String> entry : modeViews.entrySet())
+            entry.getKey().setVisibility((" " + entry.getValue() + " ").contains(" " + shown + " ") ? View.VISIBLE : View.GONE);
     }
-    private String colourSettingsCommand() {
-        String json = String.format(Locale.ROOT, "{\"brightness\":%.2f,\"denoise\":\"%s\",\"colourNoise\":\"%s\",\"temporal\":\"%s\",\"removeDots\":%b,\"cameraView\":%b,\"chipTexture\":%.3f}",
-                (colourBrightness.getProgress() + 100) / 100.0, LEVELS[colourDenoise], LEVELS[colourNoise], LEVELS[colourTemporal], removeDots, pink, colourTexture.getProgress() * 0.005);
+    private static String detailText(int tenths) {
+        return String.format(Locale.ROOT, "Detail boost: %.1f (0 = none, 2.8 = default)", tenths / 10.0);
+    }
+    private String colourSettingsCommand(String name) {
+        String json = String.format(Locale.ROOT, "{\"brightness\":%.2f,\"denoise\":\"%s\",\"colourNoise\":\"%s\",\"temporal\":\"%s\",\"removeDots\":%b,\"cameraView\":%b,\"chipTexture\":%.3f,\"chipDetail\":%.2f,\"grey\":%b,\"frames\":%b}",
+                (colourBrightness.getProgress() + 100) / 100.0, LEVELS[colourDenoise], LEVELS[colourNoise], LEVELS[colourTemporal], removeDots, name.equals("pink"), colourTexture.getProgress() * 0.005,
+                colourDetail.getProgress() / 10.0, name.equals("grey"), colourFrames.isChecked());
         return "mkdir -p " + BASE + " && chmod 0700 " + BASE + " && printf '%s' " + quote(json) + " > " + BASE
                 + "/colour.json.new && mv " + BASE + "/colour.json.new " + BASE + "/colour.json || { echo "
                 + quote("Could not write the colour settings") + "; exit 1; }; ";
     }
     private void applyColourSettings() {
-        String command = colourSettingsCommand();
+        String command = colourSettingsCommand(mode);
         worker.execute(() -> {
             try {
                 root(MainActivity.this, command);
-                handler.post(() -> detail.setText("Colour brightness saved; it changes at once while full-size colour runs."));
-            } catch (Exception error) { handler.post(() -> detail.setText("Colour brightness: " + error.getMessage())); }
+                handler.post(() -> detail.setText("Saved; the picture changes at once."));
+            } catch (Exception error) { handler.post(() -> detail.setText("Colour settings: " + error.getMessage())); }
         });
     }
     /* Camera MCU firmware (ir1280.sh mcu-flash / mcu-restore). The headset builds the
@@ -688,14 +739,14 @@ public class MainActivity extends Activity {
         if (settings == null || brightness == null || colourBrightness == null) return;
         settings.edit()
                 .putInt("brightness", brightness.getProgress())
-                .remove("colourSharpness").putInt("colourTexture", colourTexture.getProgress()).putInt("colourLevel", colourBrightness.getProgress() + 100)
+                .remove("colourSharpness").putInt("colourTexture", colourTexture.getProgress()).putInt("colourDetail", colourDetail.getProgress()).putBoolean("colourFrames", colourFrames.isChecked()).putInt("colourLevel", colourBrightness.getProgress() + 100)
                 .putInt("grain", colourDenoise).putInt("speckle", colourNoise)
                 .putInt("temporalDenoise", colourTemporal).putBoolean("removeDots", removeDots)
                 .putString("filter", filter.getSelectedItem().toString())
                 .putInt("look", look.getSelectedItemPosition())
                 .putInt("colour", picker.colour())
                 .putString("denoise", denoise.getSelectedItem().toString())
-                .putBoolean("match", match.isChecked())
+                .putBoolean("match", match.isChecked()).putBoolean("fineLooks", fineLooks.isChecked())
                 .putBoolean("aa", aa.isChecked())
                 .putBoolean("display120", display.isChecked())
                 .apply();
@@ -721,7 +772,7 @@ public class MainActivity extends Activity {
                 + (aa.isChecked() ? " --aa edge" : "") + (display.isChecked() ? " --display-refresh 120" : "")
                 + " --denoise " + quote(denoise.getSelectedItem().toString())
                 + " --brightness-match " + (match.isChecked() ? "on" : "off")
-                + " --look " + lookValue();
+                + " --fine-looks " + (fineLooks.isChecked() ? "on" : "off") + " --look " + lookValue();
         task(() -> {
             // A running colour decoder gives way to IR (the cameras stay at full size).
             String stopped = BASE + "/ir-headset --status | grep -q '\"status\":\"stopped\"'";
@@ -745,11 +796,12 @@ public class MainActivity extends Activity {
             if (!acting.get() && busy.compareAndSet(false, true)) worker.execute(() -> {
                 try {
                     String text = root(MainActivity.this, "if [ -x " + BASE + "/ir-headset ]; then " + BASE + "/ir-headset --status; else echo '{\"status\":\"ready to stage\"}'; fi; "
-                            + "echo; echo \"#jobs $(" + JOBS + ")\"; echo \"#heat $(" + HEAT + ")\"; echo \"#rate $(getprop debug.oculus.refreshRate)\"; echo \"#setup $(tail -n 1 " + BASE + "/ir1280.log 2>/dev/null)\"; "
+                            + "echo; echo \"#jobs $(" + JOBS + ")\"; echo \"#mode $(" + COLOUR_MODE + ")\"; echo \"#heat $(" + HEAT + ")\"; echo \"#rate $(getprop debug.oculus.refreshRate)\"; echo \"#setup $(tail -n 1 " + BASE + "/ir1280.log 2>/dev/null)\"; "
                             + "echo \"#firmware $(tail -n 1 " + BASE + "/mcu.log 2>/dev/null)\"; exit 0");
                     JSONObject obj = new JSONObject(text.split("\n", 2)[0]); String status = obj.optString("status", "Unknown");
                     String jobs = tagged(text, "#jobs "), warmth = tagged(text, "#heat "), setup = tagged(text, "#setup "), firmware = tagged(text, "#firmware ");
                     handler.post(() -> {
+                        if (!acting.get()) showMode(tagged(text, "#mode "));
                         showHeat(warmth); showRefreshRate(tagged(text, "#rate "));
                         lastStatus = status; remoteJob = jobName(jobs, status);
                         remoteScript = !jobs.replace("start", "").trim().isEmpty();

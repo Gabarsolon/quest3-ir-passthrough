@@ -1,11 +1,11 @@
 // Spatial, luminance-only directional anti-aliasing for reconstructed IR.
-// INPUT_SIZE is supplied by the launcher. Flat/low-contrast regions pass through.
+// Flat/low-contrast regions pass through.
 uniform highp sampler2D irResolvedImage;
 in highp vec2 uv;
 layout(yuv) out vec4 color;
 
 float resolveEdge(vec2 p) {
-    const vec2 pixel = 1.0 / INPUT_SIZE;
+    vec2 pixel = 1.0 / vec2(textureSize(irResolvedImage, 0));
     float center = texture(irResolvedImage, p).r;
     float nw = texture(irResolvedImage, p + vec2(-1.0, -1.0) * pixel).r;
     float ne = texture(irResolvedImage, p + vec2(1.0, -1.0) * pixel).r;
@@ -28,5 +28,6 @@ float resolveEdge(vec2 p) {
 }
 
 void main() {
-    color = irOutput(clamp(resolveEdge(uv), 0.0, 1.0));
+    float y = clamp(resolveEdge(uv), 0.0, 1.0);
+    color = irOutput(y, irColoured() ? irSmooth(irResolvedImage, uv) : y);
 }

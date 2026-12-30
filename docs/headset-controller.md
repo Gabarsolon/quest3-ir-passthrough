@@ -1,7 +1,7 @@
 # Headset-only controller
 
 This page describes the controller and the build. For the current app see the
-[v1.1.0 release notes](releases/v1.1.0.md) and [full-size colour](full-size-colour.md).
+[v1.2.0 release notes](releases/v1.2.0.md) and [full-size colour](full-size-colour.md).
 
 The Quest IR control app runs the reader, factory calibration calculation,
 Frida injection, monitoring, and heartbeat on the Quest itself. It does not need

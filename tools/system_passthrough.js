@@ -40,19 +40,29 @@ function lookValues(value) {
     return [ramp[0], ramp[1], ramp[2], mode, ramp[3], ramp[4], ramp[5], 0, ramp[6], ramp[7], ramp[8], 0];
 }
 // Shared by the warp and anti-aliasing shaders: grey -> the look -> YUV
-// (BT.601, chroma centred on 0.5, like the grey output it replaces).
+// (BT.601, chroma centred on 0.5, like the grey output it replaces). The output keeps
+// chroma at half size, where a dark scene's grain turned into squares of colour: the
+// chroma comes from a smoothed grey, the luma from the sharp one.
 const LOOK_SOURCE = `
 uniform vec4 irLook[3];
 const vec3 IR_HEAT[6] = vec3[6](vec3(0.0, 0.0, 0.03), vec3(0.33, 0.0, 0.5), vec3(0.82, 0.08, 0.3),
     vec3(1.0, 0.5, 0.0), vec3(1.0, 0.9, 0.2), vec3(1.0, 1.0, 1.0));
-vec4 irOutput(float y) {
-    int mode = int(irLook[0].a + 0.5);
-    if (mode == 0) return vec4(y, 0.5, 0.5, 1.0);
-    vec3 rgb;
-    if (mode == 1) rgb = y < 0.5 ? mix(irLook[0].rgb, irLook[1].rgb, y * 2.0) : mix(irLook[1].rgb, irLook[2].rgb, y * 2.0 - 1.0);
-    else { float s = y * 5.0; int i = min(int(s), 4); rgb = mix(IR_HEAT[i], IR_HEAT[i + 1], s - float(i)); }
-    float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
-    return vec4(luma, clamp(0.5 + 0.564 * (rgb.b - luma), 0.0, 1.0), clamp(0.5 + 0.713 * (rgb.r - luma), 0.0, 1.0), 1.0);
+bool irColoured() { return irLook[0].a > 0.5; }
+vec3 irColour(float y) {
+    if (irLook[0].a < 1.5) return y < 0.5 ? mix(irLook[0].rgb, irLook[1].rgb, y * 2.0) : mix(irLook[1].rgb, irLook[2].rgb, y * 2.0 - 1.0);
+    float s = y * 5.0; int i = min(int(s), 4); return mix(IR_HEAT[i], IR_HEAT[i + 1], s - float(i));
+}
+// The mean of p and four bilinear samples 1.7 pixels around it.
+float irSmooth(highp sampler2D image, vec2 p) {
+    vec2 a = vec2(1.5, 0.75) / vec2(textureSize(image, 0)), b = vec2(-0.75, 1.5) / vec2(textureSize(image, 0));
+    return 0.2 * (texture(image, p).r + texture(image, p + a).r + texture(image, p - a).r + texture(image, p + b).r + texture(image, p - b).r);
+}
+vec4 irOutput(float y, float smoothed) {
+    if (!irColoured()) return vec4(y, 0.5, 0.5, 1.0);
+    const vec3 weights = vec3(0.299, 0.587, 0.114);
+    vec3 rgb = irColour(smoothed);
+    float luma = dot(rgb, weights);
+    return vec4(dot(irColour(y), weights), clamp(0.5 + 0.564 * (rgb.b - luma), 0.0, 1.0), clamp(0.5 + 0.713 * (rgb.r - luma), 0.0, 1.0), 1.0);
 }
 `;
 
@@ -168,6 +178,7 @@ const sources = ['left', 'right'].map((eye, i) => ({
     sequence: Memory.allocUtf8String(OPTIONS.directory + '/' + eye + '.raw.rgba.seq'),
     stamp: Memory.allocUtf8String(OPTIONS.directory + '/' + eye + '.raw.stamp'),
     pixels: directFrames ? ptr(0) : Memory.alloc(IR_W * IR_H), upload: 0, yuv: 0, map: 0, mapping: mappings[i].mapping,
+    ahbFine: ptr(0), imageFine: ptr(0), yuvFine: 0, antialiasFine: 0,
     ahb: ptr(0), image: ptr(0), antialias: 0, display: 0, table: 0, queries: null
 }));
 let program = 0, framebuffer = 0, display = ptr(0), api;
@@ -235,23 +246,35 @@ function configureOutput(display, extensions) {
     } else attrs.add(8).writeU32(0x3038);
 }
 
-function allocateAntialias(source) {
-    G.genTex(1, scratch); source.antialias = scratch.readU32();
-    G.bindTex(0x0de1, source.antialias); textureParameters(0x0de1);
+function allocateAntialias(source, size = OPTIONS.outputSize, key = 'antialias') {
+    G.genTex(1, scratch); source[key] = scratch.readU32();
+    G.bindTex(0x0de1, source[key]); textureParameters(0x0de1);
     if (protectedContent) {
         // EXT_protected_textures requires setting protection before TexStorage.
         G.param(0x0de1, 0x8bfa, 1);
-        G.texStorage(0x0de1, 1, 0x8229, OPTIONS.outputSize[0], OPTIONS.outputSize[1]);
-    } else G.texImage(0x0de1, 0, 0x8229, OPTIONS.outputSize[0], OPTIONS.outputSize[1],
+        G.texStorage(0x0de1, 1, 0x8229, size[0], size[1]);
+    } else G.texImage(0x0de1, 0, 0x8229, size[0], size[1],
         0, 0x1903, 0x1401, ptr(0));
+}
+
+// One image the compositor samples instead of the camera's, size pixels large.
+function allocateOutput(source, size, suffix) {
+    descriptor.writeU32(size[0]); descriptor.add(4).writeU32(size[1]);
+    const result = allocate(descriptor, scratch);
+    if (result !== 0) throw Error('YUV AHardwareBuffer allocation failed: ' + result);
+    const ahb = source['ahb' + suffix] = scratch.readPointer();
+    const image = source['image' + suffix] = createImage(display, ptr(0), 0x3140, nativeBuffer(ahb), attrs);
+    if (image.isNull()) throw Error('YUV EGLImage creation failed');
+    G.genTex(1, scratch); source['yuv' + suffix] = scratch.readU32();
+    G.bindTex(0x8d65, source['yuv' + suffix]); textureParameters(0x8d65);
+    G.imageTarget(0x8d65, image);
 }
 
 function compileAntialias() {
     const vs = compileShader(0x8b31, '#version 310 es\nout highp vec2 uv;void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}');
     let fs = 0;
     try {
-        const dimensions = OPTIONS.outputSize.map(v => Number(v).toFixed(1)).join(',');
-        fs = compileShader(0x8b30, '#version 310 es\n#extension GL_EXT_YUV_target : require\nprecision highp float;\n#define INPUT_SIZE vec2(' + dimensions + ')\n' + LOOK_SOURCE + AA_SOURCE);
+        fs = compileShader(0x8b30, '#version 310 es\n#extension GL_EXT_YUV_target : require\nprecision highp float;\n' + LOOK_SOURCE + AA_SOURCE);
         antialiasProgram = G.program();
         G.attachShader(antialiasProgram, vs); G.attachShader(antialiasProgram, fs);
         G.link(antialiasProgram); G.programiv(antialiasProgram, 0x8b82, scratch);
@@ -382,7 +405,7 @@ function initialize() {
             ? (imageWarp ? 'p=warpCoordinates(p);' : 'p=texture(irMapping,p).rg;')
             : transform + fit;
         const output = OPTIONS.antialiasing === 'edge' ? 'out vec4 color;' : 'layout(yuv) out vec4 color;';
-        const fragment = '#version 310 es\n#extension GL_EXT_YUV_target : require\n#define SGSR_SHARPNESS ' + Number(OPTIONS.sgsrSharpness).toFixed(6) + '\nprecision highp float;in highp vec2 uv;uniform highp sampler2D irImage;uniform highp sampler2D irMapping;uniform vec2 irRange;uniform int irFilter;' + output + '\n' + SGSR_SIZED + '\n' + LOOK_SOURCE + '\n' + (imageWarp ? warpConstants() + WARP_SOURCE : '') + '\nvoid main(){vec2 p=(uv-0.5)/' + Number(OPTIONS.zoom).toFixed(6) + '+0.5;' + coordinates + 'float sampleY=irFilter==2?sgsrLuma(p):texture(irImage,p).r;float y=clamp((sampleY-irRange.x)*irRange.y,0.0,1.0);if(any(lessThan(p,vec2(0.0)))||any(greaterThan(p,vec2(1.0))))y=0.0;color=' + (OPTIONS.antialiasing === 'edge' ? 'vec4(y,0.5,0.5,1.0)' : 'irOutput(y)') + ';}';
+        const fragment = '#version 310 es\n#extension GL_EXT_YUV_target : require\n#define SGSR_SHARPNESS ' + Number(OPTIONS.sgsrSharpness).toFixed(6) + '\nprecision highp float;in highp vec2 uv;uniform highp sampler2D irImage;uniform highp sampler2D irMapping;uniform vec2 irRange;uniform int irFilter;' + output + '\n' + SGSR_SIZED + '\n' + LOOK_SOURCE + '\n' + (imageWarp ? warpConstants() + WARP_SOURCE : '') + '\nvoid main(){vec2 p=(uv-0.5)/' + Number(OPTIONS.zoom).toFixed(6) + '+0.5;' + coordinates + 'float sampleY=irFilter==2?sgsrLuma(p):texture(irImage,p).r;float y=clamp((sampleY-irRange.x)*irRange.y,0.0,1.0);bool outside=any(lessThan(p,vec2(0.0)))||any(greaterThan(p,vec2(1.0)));if(outside)y=0.0;' + (OPTIONS.antialiasing === 'edge' ? 'color=vec4(y,0.5,0.5,1.0)' : 'float s=y;if(irColoured()&&!outside)s=clamp((irSmooth(irImage,p)-irRange.x)*irRange.y,0.0,1.0);color=irOutput(y,s)') + ';}';
         let fs = 0;
         try {
             fs = compileShader(0x8b30, fragment);
@@ -408,14 +431,12 @@ function initialize() {
             G.genTex(1, scratch); source.upload = scratch.readU32();
             G.bindTex(0x0de1, source.upload); textureParameters(0x0de1);
             G.texImage(0x0de1, 0, 0x8229, IR_W, IR_H, 0, 0x1903, 0x1401, ptr(0));
-            const result = allocate(descriptor, scratch);
-            if (result !== 0) throw Error('YUV AHardwareBuffer allocation failed: ' + result);
-            source.ahb = scratch.readPointer();
-            source.image = createImage(display, ptr(0), 0x3140, nativeBuffer(source.ahb), attrs);
-            if (source.image.isNull()) throw Error('YUV EGLImage creation failed');
-            G.genTex(1, scratch); source.yuv = scratch.readU32();
-            G.bindTex(0x8d65, source.yuv); textureParameters(0x8d65);
-            G.imageTarget(0x8d65, source.image);
+            allocateOutput(source, OPTIONS.outputSize, '');
+            // The format keeps colour at half size: a colour look gets a larger image.
+            if (OPTIONS.lookSize) {
+                allocateOutput(source, OPTIONS.lookSize, 'Fine');
+                if (OPTIONS.antialiasing === 'edge') allocateAntialias(source, OPTIONS.lookSize, 'antialiasFine');
+            }
         }
         const imageLocation = G.location(program, Memory.allocUtf8String('irImage'));
         const rangeLocation = G.location(program, Memory.allocUtf8String('irRange'));
@@ -429,6 +450,8 @@ function initialize() {
             api.antialias(antialiasProgram, sources[0].antialias, sources[1].antialias,
                 G.location(antialiasProgram, Memory.allocUtf8String('irResolvedImage')));
         }
+        if (OPTIONS.lookSize) api.fine(sources[0].yuvFine, sources[1].yuvFine, sources[0].antialiasFine, sources[1].antialiasFine,
+            OPTIONS.lookSize[0], OPTIONS.lookSize[1]);
         api.lookLocations(G.location(program, Memory.allocUtf8String('irLook')),
             antialiasProgram ? G.location(antialiasProgram, Memory.allocUtf8String('irLook')) : -1);
         if (OPTIONS.calibration) api.maps(sources[0].map, sources[1].map,
@@ -452,16 +475,21 @@ function cleanup(allowGl = true) {
     // NativeFunction calls release the JS lock. A second teardown callback may
     // therefore arrive while the first is releasing tracking/EGL resources.
     disposed = true;
+    // The ingest thread uses the pose tracker. This runs on the draw thread as soon as
+    // it sees the stop flag, which can be before the script has stopped that thread.
+    if (api) api.stopIngest();
     if (!poseTracker.isNull()) { destroyPoseTracker(9, poseTracker); poseTracker = ptr(0); }
     for (const source of sources) {
-        for (const texture of [source.upload, source.yuv, source.map, source.antialias, source.display, source.table]) {
+        for (const texture of [source.upload, source.yuv, source.map, source.antialias, source.display, source.table,
+            source.yuvFine, source.antialiasFine]) {
             if (allowGl && texture) { scratch.writeU32(texture); G.delTex(1, scratch); }
         }
         source.upload = 0; source.yuv = 0; source.map = 0; source.antialias = 0; source.display = 0; source.table = 0;
+        source.yuvFine = 0; source.antialiasFine = 0;
         if (allowGl && source.queries) G.delQueries(8, source.queries);
         source.queries = null;
-        if (!source.image.isNull()) { destroyImage(display, source.image); source.image = ptr(0); }
-        if (!source.ahb.isNull()) { release(source.ahb); source.ahb = ptr(0); }
+        for (const key of ['image', 'imageFine']) if (!source[key].isNull()) { destroyImage(display, source[key]); source[key] = ptr(0); }
+        for (const key of ['ahb', 'ahbFine']) if (!source[key].isNull()) { release(source[key]); source[key] = ptr(0); }
     }
     if (allowGl && framebuffer) { scratch.writeU32(framebuffer); G.delFbo(1, scratch); }
     if (allowGl && program) G.delProgram(program);
@@ -493,7 +521,7 @@ const imports = {control: storage, pose_records: poseRecords, ingest_lock: inges
     glGetQueryObjectui64vEXT: getProc(Memory.allocUtf8String('glGetQueryObjectui64vEXT'))};
 const timerSupported = !imports.glQueryCounterEXT.isNull() && !imports.glGetQueryObjectui64vEXT.isNull();
 for (const name of ['clock_gettime', 'open', 'read', 'close', 'memcpy', 'syscall',
-    'pthread_mutex_lock', 'pthread_mutex_trylock', 'pthread_mutex_unlock', 'pthread_create', 'pthread_join'])
+    'pthread_mutex_lock', 'pthread_mutex_trylock', 'pthread_mutex_unlock', 'pthread_create', 'pthread_join', 'pthread_self'])
     imports[name] = libc.getExportByName(name);
 for (const name of ['glGetIntegerv', 'glGetBooleanv', 'glIsEnabled', 'glEnable', 'glDisable',
     'glGetUniformLocation', 'glGetUniformiv', 'glActiveTexture', 'glBindTexture', 'glTexParameteri', 'glBindSampler',
@@ -507,6 +535,8 @@ const module = new CModule('#define IR_W ' + IR_W + '\n#define IR_H ' + IR_H + '
 api = {
     configure: new NativeFunction(module.configure, 'void', ['pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'int', 'int']),
     resources: new NativeFunction(module.set_resources, 'void', ['uint', 'uint', 'uint', 'uint', 'uint', 'uint', 'int', 'int', 'uint', 'uint']),
+    fine: new NativeFunction(module.set_fine, 'void', ['uint', 'uint', 'uint', 'uint', 'uint', 'uint']),
+    fineLooks: new NativeFunction(module.set_fine_looks, 'void', ['uint']),
     heartbeat: new NativeFunction(module.heartbeat, 'void', []),
     delay: new NativeFunction(module.set_delay, 'void', ['uint']),
     filter: new NativeFunction(module.set_filter, 'void', ['uint']),
@@ -555,6 +585,7 @@ api.match(OPTIONS.brightnessMatch === false ? 0 : 1);
 const lookBuffer = Memory.alloc(48);
 function applyLook(value) { lookBuffer.writeByteArray(new Float32Array(lookValues(value)).buffer); api.look(lookBuffer); }
 applyLook(OPTIONS.look || 'grey');
+api.fineLooks(OPTIONS.fineLooks ? 1 : 0);
 api.denoise(Math.max(0, denoiseLevels.indexOf(OPTIONS.denoise || 'off')));
 if (OPTIONS.poseCorrection) {
     const extrinsics = Memory.alloc(14 * 4);
@@ -807,6 +838,11 @@ rpc.exports.setlook = function (value) {
     lookValues(value);
     OPTIONS.look = value;
     for (const renderer of renderers.values()) renderer.applyLook(value);
+};
+rpc.exports.setfinelooks = function (value) {
+    if (value !== 'on' && value !== 'off') throw Error('Invalid fine looks');
+    OPTIONS.fineLooks = value === 'on';
+    for (const renderer of renderers.values()) renderer.api.fineLooks(value === 'on' ? 1 : 0);
 };
 rpc.exports.setdenoise = function (value) {
     const levels = ['off', 'low', 'medium', 'high'];

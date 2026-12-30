@@ -49,6 +49,8 @@ static const char *brightness_match="on",*denoise="off";
 /* Colour look: grey, night, amber, blue, sepia, heat, or a custom colour as
    rrggbb (it becomes mid-grey; black stays black). */
 static const char *look="grey";
+/* 1280x1024: a colour look drawn at twice the size (finer colour, more GPU work). */
+static const char *fine_looks="on";
 static int valid_look(const char *v) {
     static const char *names[]={"grey","night","amber","blue","sepia","heat"};
     for(int i=0;i<6;i++) if(!strcmp(v,names[i]))return 1;
@@ -401,6 +403,9 @@ static char *hook_source(IrCamera camera[4],double brightness,const char *filter
     json_object_set_double_member(obj,"brightness",brightness);json_object_set_double_member(obj,"sgsrSharpness",sharpness);
     json_object_set_string_member(obj,"antialiasing",aa);
     double size[]={1280,960};json_object_set_array_member(obj,"outputSize",numbers(size,2));
+    /* The output keeps colour at half size: twice as large, a look has a colour per camera pixel. */
+    double fine[]={2560,1920};if(ir_w==1280)json_object_set_array_member(obj,"lookSize",numbers(fine,2));
+    json_object_set_boolean_member(obj,"fineLooks",!strcmp(fine_looks,"on"));
     double irsource[]={ir_w,ir_h};json_object_set_array_member(obj,"irSize",numbers(irsource,2));
     if(direct_mode) {
         JsonObject *df=json_object_new();JsonArray *eyes[2]={json_array_new(),json_array_new()};
@@ -474,6 +479,7 @@ static int valid_setting(const char *key,const char *value) {
     if(!strcmp(key,"denoise"))return !strcmp(value,"off")||!strcmp(value,"low")||!strcmp(value,"medium")||!strcmp(value,"high");
     if(!strcmp(key,"match"))return !strcmp(value,"on")||!strcmp(value,"off");
     if(!strcmp(key,"look"))return valid_look(value);
+    if(!strcmp(key,"fine-looks"))return !strcmp(value,"on")||!strcmp(value,"off");
     return 0;
 }
 static void apply_controls(void) {
@@ -498,6 +504,7 @@ static void apply_controls(void) {
         else if(!strcmp(key,"denoise")){method="setdenoise";args=g_strdup_printf("[\"%s\"]",value);}
         else if(!strcmp(key,"match")){method="setmatch";args=g_strdup_printf("[\"%s\"]",value);}
         else if(!strcmp(key,"look")){method="setlook";args=g_strdup_printf("[\"%s\"]",value);}
+        else if(!strcmp(key,"fine-looks")){method="setfinelooks";args=g_strdup_printf("[\"%s\"]",value);}
         else if(!strcmp(key,"refresh")){
             if(display_override(atoi(value)))g_print("Display refresh set to %s.\n",*value=='0'?"default":value);
             continue;
@@ -768,7 +775,7 @@ int main(int argc,char **argv) {
         if(!strcmp(argv[i],"--raw")){colour_raw=1;continue;}
         if(!strcmp(argv[i],"--chip")){colour_chip=1;continue;}
         if(!strcmp(argv[i],"--capture-only")){colour_capture=1;continue;}
-        if(!strcmp(argv[i],"--help")){puts("ir-headset [--seconds N] [--brightness 0..4] [--display-refresh 72|80|90|120] [--filter linear|cubic|sgsr] [--sgsr-sharpness 1..2] [--aa off|edge] [--pose-age 0..60 ms] [--frame-select closest|newest] [--denoise off|low|medium|high] [--brightness-match on|off] [--look grey|night|amber|blue|sepia|heat|rrggbb] [--no-fast-mode] [--colour [--raw [--chip]|--capture-only]] [--status|--stop|--check-only|--repair-ipd] [--set brightness|filter|refresh|pose-age|frame-select|denoise|match|look <value>]");return 0;}
+        if(!strcmp(argv[i],"--help")){puts("ir-headset [--seconds N] [--brightness 0..4] [--display-refresh 72|80|90|120] [--filter linear|cubic|sgsr] [--sgsr-sharpness 1..2] [--aa off|edge] [--pose-age 0..60 ms] [--frame-select closest|newest] [--denoise off|low|medium|high] [--brightness-match on|off] [--look grey|night|amber|blue|sepia|heat|rrggbb] [--fine-looks on|off] [--no-fast-mode] [--colour [--raw [--chip]|--capture-only]] [--status|--stop|--check-only|--repair-ipd] [--set brightness|filter|refresh|pose-age|frame-select|denoise|match|look <value>]");return 0;}
         if(i+1>=argc){fputs("Missing argument\n",stderr);return 2;}
         const char *name=argv[i++],*value=argv[i];char *end;
         if(!strcmp(name,"--filter")){filter=value;continue;}
@@ -777,6 +784,7 @@ int main(int argc,char **argv) {
         if(!strcmp(name,"--denoise")&&(!strcmp(value,"off")||!strcmp(value,"low")||!strcmp(value,"medium")||!strcmp(value,"high"))){denoise=value;continue;}
         if(!strcmp(name,"--brightness-match")&&(!strcmp(value,"on")||!strcmp(value,"off"))){brightness_match=value;continue;}
         if(!strcmp(name,"--look")&&valid_look(value)){look=value;continue;}
+        if(!strcmp(name,"--fine-looks")&&(!strcmp(value,"on")||!strcmp(value,"off"))){fine_looks=value;continue;}
         double n=strtod(value,&end);if(*end || !*value || !isfinite(n)){fputs("Invalid number\n",stderr);return 2;}
         if(!strcmp(name,"--brightness"))brightness=n;
         else if(!strcmp(name,"--seconds"))seconds=n;

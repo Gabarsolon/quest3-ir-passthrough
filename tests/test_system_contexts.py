@@ -134,12 +134,13 @@ int run_tests(void){
     def test_foreign_namespaces_and_cleanup(self):
         source = (ROOT / 'tools/system_passthrough.c').read_text()
         code = source[:source.index('static Q now_ms')]
-        code += source[source.index('typedef struct {\n  int active, texture'):source.index('static int validate_pose_layout')]
         code += r'''
 Control control; PoseRecord pose_records[1]; void *render_context=(void *)1;
 static void *current=(void *)2;
 static int queries,binds,releases,active=0x84c7,matched=1;
 static int textures[16];
+static void *thread=(void *)5;
+void *pthread_self(void){return thread;}
 void *eglGetCurrentContext(void){return current;}
 static Q now_ms(void){return 10000;}
 void glGetIntegerv(U key,int *out){
@@ -186,7 +187,7 @@ static void reset(void){
             code += function(source, name)
         code += EXPORT + r'''
 int run_tests(void){
- GumInvocationContext ic;
+ GumInvocationContext ic;unsigned i;
  // Equal program/texture numbers in another context must trigger no GL work.
  reset();current=(void*)2;on_enter(&ic);on_leave(&ic);
  if(queries||binds||releases||control.cache_count||control.owner_calls)return 10;
@@ -214,6 +215,18 @@ int run_tests(void){
  reset();current=(void*)1;on_enter(&ic);binds=queries=0;current=(void*)2;
  on_leave(&ic);
  if(binds||queries||control.enabled||control.errors!=1||control.owner_calls)return 18;
+ // Another thread's draw in its own context, during ours, is none of our business.
+ reset();current=(void*)1;on_enter(&ic);current=(void*)2;thread=(void*)6;on_enter(&ic);on_leave(&ic);
+ if(control.errors||control.owner_calls!=1||textures[3]!=101)return 19;
+ current=(void*)1;thread=(void*)5;on_leave(&ic);
+ if(control.owner_calls||textures[3]!=80)return 20;
+ // Frida gives a third listener a slot over its own fields: leave it alone.
+ for(i=0;i<sizeof(ic);i++)ic.data[i]=0xa5;
+ reset();on_enter(&ic);on_leave(&ic);
+ for(i=0;i<sizeof(ic);i++)if(ic.data[i]!=0xa5)return 21;
+ // A listener attached during a draw gets on_leave without on_enter.
+ reset();on_leave(&ic);
+ if(binds||queries||control.errors||control.owner_calls)return 22;
  return 0;
 }
 '''

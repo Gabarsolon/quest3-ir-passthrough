@@ -34,6 +34,7 @@ extern unsigned char fence_lock[];
 /* Guards the frame rings below between the ingest timer (Frida JS thread) and
  * the compositor's draw thread. The draw thread only ever uses trylock. */
 extern unsigned char ingest_lock[];
+extern void *pthread_self(void);
 extern void *eglGetCurrentContext(void);
 extern void *render_context;
 extern void glGetIntegerv(U, int *);
@@ -125,6 +126,9 @@ typedef struct {
   U pose_valid;
   U upload_filter;
   U antialias_texture;
+  /* Output images [0] plain, [1] twice as large for a colour look (chroma is half size);
+   * yuv_texture is the one drawn last, which the compositor samples. */
+  U outputs[2], antialiased[2];
   /* Pre-pass (draw thread): the matched/denoised frame the warp samples, the
    * 256 x 1 table texture, and GPU timestamp pairs around the pass. */
   U display_texture, display_ready, display_filter, lut_texture;
@@ -150,6 +154,20 @@ typedef struct {
   Q direct_torn;
 } Source;
 
+/* What a draw's on_enter leaves for its on_leave. Kept in our own memory, not in
+ * GUM_IC_GET_INVOCATION_DATA: Frida has room for two listeners per function
+ * (GUM_MAX_LISTENERS_PER_FUNCTION) and does not check it. With both compositor
+ * contexts rendering, glDrawElements has three (the context observer is the first), and
+ * the third one's data overwrote Frida's own fields after it: on_leave was skipped, our
+ * image stayed bound and was taken for a new camera frame. Also, a listener attached
+ * during a draw gets that draw's on_leave without an on_enter: owner_call is 0 then.
+ * A context is current on one thread only, so its draws never overlap. */
+typedef struct {
+  int active, texture, unit, replaced, ubo_replaced, ubo, generic_ubo, fence_block, owner_call;
+  long long ubo_start, ubo_size;
+  void *thread;
+} Invocation;
+
 typedef struct {
   volatile U enabled, ready, cleaned, errors;
   U normalize, swap_eyes, program, framebuffer, width, height, delay_ms;
@@ -173,6 +191,7 @@ typedef struct {
   int look_location, antialias_look_location;
   /* Pre-pass: brightness match between frames (0/1) and denoise level (0..3). */
   U match, denoise;
+  U fine_width, fine_height, fine_looks;  /* the larger output, only drawn with a colour look on */
   U prepass_program, prepass_framebuffer, timer_ready;
   int prepass_raw_location, prepass_lut_location, prepass_params_location;
   Q prepass_gpu_total, prepass_gpu_count, prepass_gpu_max;
@@ -214,6 +233,7 @@ typedef struct {
   /* identity_lut(): module data stays read-only, so the table lives here. */
   float identity[256];
   U identity_ready;
+  Invocation call;     /* the draw in progress */
 } Control;
 
 extern Control control;
@@ -251,8 +271,8 @@ void set_resources(U program, U framebuffer, U left_upload, U right_upload,
   control.framebuffer = framebuffer;
   control.sources[0].upload_texture = left_upload;
   control.sources[1].upload_texture = right_upload;
-  control.sources[0].yuv_texture = left_yuv;
-  control.sources[1].yuv_texture = right_yuv;
+  control.sources[0].yuv_texture = control.sources[0].outputs[0] = left_yuv;
+  control.sources[1].yuv_texture = control.sources[1].outputs[0] = right_yuv;
   control.image_location = image_location;
   control.range_location = range_location;
   control.width = width;
@@ -260,6 +280,18 @@ void set_resources(U program, U framebuffer, U left_upload, U right_upload,
   control.ready = 1;
 }
 
+void set_fine(U left_yuv, U right_yuv, U left_antialias, U right_antialias, U width, U height) {
+  control.sources[0].outputs[1] = left_yuv;
+  control.sources[1].outputs[1] = right_yuv;
+  control.sources[0].antialiased[1] = left_antialias;
+  control.sources[1].antialiased[1] = right_antialias;
+  control.fine_width = width;
+  control.fine_height = height;
+}
+void set_fine_looks(U on) {
+  control.fine_looks = on;
+  control.sources[0].remap_dirty = 1; control.sources[1].remap_dirty = 1;
+}
 void heartbeat(void) { control.heartbeat = now_ms(); }
 void set_delay(U value) { if (value <= 200) control.delay_ms = value; }
 void set_filter(U value) { if (value <= 2) control.filter_mode = value; }
@@ -273,8 +305,8 @@ void set_warp_locations(int top, int bottom, int eye) {
 void set_antialias(U program, U left, U right, int image_location) {
   control.antialias_program = program;
   control.antialias_image_location = image_location;
-  control.sources[0].antialias_texture = left;
-  control.sources[1].antialias_texture = right;
+  control.sources[0].antialiased[0] = left;
+  control.sources[1].antialiased[0] = right;
 }
 void configure_pose(void *tracker, const float *cameras, U age,
     const char *left_stamp, const char *right_stamp) {
@@ -776,9 +808,21 @@ int start_ingest(void) {
 }
 
 /* Wakes and joins the thread: returns within microseconds, so it is safe on
- * the compositor's draw thread (eglDestroyContext) and before unload. */
+ * the compositor's draw thread (eglDestroyContext) and before unload. The draw
+ * thread and the script's thread may both call it: whoever comes second waits,
+ * so for every caller the thread is gone afterwards. ingest_running: 2 = being joined. */
 void stop_ingest(void) {
-  if (!control.ingest_running) return;
+  U mine;
+  pthread_mutex_lock(ingest_lock);
+  mine = control.ingest_running == 1;
+  if (mine) control.ingest_running = 2;
+  pthread_mutex_unlock(ingest_lock);
+  if (!mine) {
+    long pause[2] = {0, 100000};
+    while (control.ingest_running == 2)
+      syscall(SYS_FUTEX, (long)&control.ingest_running, (long)FUTEX_WAIT, 2L, (long)pause, 0L, 0L);
+    return;
+  }
   control.ingest_stop = 1;
   syscall(SYS_FUTEX, (long)&control.ingest_stop, (long)FUTEX_WAKE, 0x7fffffffL, 0L, 0L, 0L);
   if (control.direct_wake) syscall(SYS_FUTEX, (long)control.direct_wake, (long)FUTEX_WAKE, 0x7fffffffL, 0L, 0L, 0L);
@@ -1057,8 +1101,12 @@ static void refresh_source(Source *s, int poll) {
     glBindTexture(0x0de1, s->map_texture);
     glActiveTexture(0x84cf);
   }
+  int fine = control.fine_looks && control.fine_width && control.look[3] > 0.5f;
+  U output = s->outputs[fine];
+  s->antialias_texture = s->antialiased[fine];
+  glViewport(0, 0, fine ? control.fine_width : control.width, fine ? control.fine_height : control.height);
   glFramebufferTexture2D(0x8ca9, 0x8ce0, control.antialias_program ? 0x0de1 : 0x8d65,
-      control.antialias_program ? s->antialias_texture : s->yuv_texture, 0);
+      control.antialias_program ? s->antialias_texture : output, 0);
   if (glCheckFramebufferStatus(0x8ca9) != 0x8cd5) { fail(); return; }
   glUniform2f(control.range_location, s->range_low, s->range_scale * control.brightness);
   glDrawArrays(4, 0, 3);
@@ -1067,12 +1115,13 @@ static void refresh_source(Source *s, int poll) {
     glUniform1i(control.antialias_image_location, 15);
     if (control.antialias_look_location >= 0) glUniform4fv(control.antialias_look_location, 3, control.look);
     glBindTexture(0x0de1, s->antialias_texture);
-    glFramebufferTexture2D(0x8ca9, 0x8ce0, 0x8d65, s->yuv_texture, 0);
+    glFramebufferTexture2D(0x8ca9, 0x8ce0, 0x8d65, output, 0);
     if (glCheckFramebufferStatus(0x8ca9) != 0x8cd5) { fail(); return; }
     glDrawArrays(4, 0, 3);
     glUseProgram(control.program);
   }
   if (glGetError() != 0) { fail(); return; }
+  s->yuv_texture = output;
   s->valid = 1;
   s->remap_dirty = 0;
   s->remaps++;
@@ -1161,10 +1210,6 @@ static void refresh(int eye, int poll) {
   if (spent > control.refresh_ns_max) control.refresh_ns_max = spent;
 }
 
-typedef struct {
-  int active, texture, unit, replaced, ubo_replaced, ubo, generic_ubo, fence_block, owner_call;
-  long long ubo_start, ubo_size;
-} Invocation;
 
 static int validate_pose_layout(U program) {
   const char *names[] = {"ColorCameraTopRowRotationQuaternion", "ColorCameraTopRowTranslation",
@@ -1384,12 +1429,13 @@ int cleanup_current(void) {
 }
 
 void on_enter(GumInvocationContext *ic) {
-  Invocation *call = GUM_IC_GET_INVOCATION_DATA(ic, Invocation);
+  (void)ic;
+  if (!render_context || eglGetCurrentContext() != render_context) return;
+  Invocation *call = &control.call;
   call->replaced = 0;
   call->ubo_replaced = 0;
   call->fence_block = -1;
-  call->owner_call = 0;
-  if (!render_context || eglGetCurrentContext() != render_context) return;
+  call->thread = pthread_self();
   call->owner_call = 1;
   control.owner_calls++;
   Q now = now_ms();
@@ -1455,11 +1501,16 @@ void on_enter(GumInvocationContext *ic) {
 }
 
 void on_leave(GumInvocationContext *ic) {
-  Invocation *call = GUM_IC_GET_INVOCATION_DATA(ic, Invocation);
-  if (!call->owner_call) return;
+  (void)ic;
+  Invocation *call = &control.call;
+  if (!render_context) return;
   if (eglGetCurrentContext() != render_context) {
-    fail(); control.owner_calls--; return;
+    /* Another context's draw, or ours changed its context on the way: then stop. */
+    if (call->owner_call && call->thread == pthread_self()) { call->owner_call = 0; fail(); control.owner_calls--; }
+    return;
   }
+  if (!call->owner_call) return;
+  call->owner_call = 0;
   if (call->ubo_replaced) {
     if (call->fence_block >= 0) control.pose_fences[call->fence_block] = glFenceSync(0x9117, 0);
     glBindBufferRange(0x8a11, 0, call->ubo, call->ubo_start, call->ubo_size);

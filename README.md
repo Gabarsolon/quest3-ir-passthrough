@@ -149,8 +149,16 @@ With the same camera firmware the app can run the colour cameras at full size:
 **Full-size colour, NEW**; **Normal colour** goes back. All of it is in RAM and
 gone after a reboot. See [how it works and its limits](docs/full-size-colour.md).
 
+**Sharper colour from several frames** (a switch in the app, off by default) also
+sharpens the colour itself in the middle of the view, for about half as much GPU load again:
+
+![Small coloured lights on a monitor, without and with colour from several frames](docs/images/colour-several-frames.png)
+
+There is also a **black and white** and a **pink** view (the camera's own picture).
+
 `python tools/quest_pictures.py` saves stock and full-size pictures of the IR and
-colour cameras on the PC, labelled and side by side.
+colour cameras on the PC, labelled and side by side. `python tools/quest_picture.py`
+saves only what passthrough shows right now.
 
 ## Options and cleanup
 
@@ -216,7 +224,7 @@ PowerShell terminal, choose an unused tag and first write matching notes in
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\publish_github.ps1 -Tag v0.2.0-preview.2
 ```
 
-The current release is `v1.1.0`; its [release notes](docs/releases/v1.1.0.md)
+The current release is `v1.2.0`; its [release notes](docs/releases/v1.2.0.md)
 list the features and known problems.
 The script loads `docs/releases/<tag>.md` and does not replace a tag
 that points elsewhere. `-DryRun` checks local prerequisites without network

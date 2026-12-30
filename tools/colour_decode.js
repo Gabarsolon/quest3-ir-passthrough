@@ -73,6 +73,8 @@ const DEFAULTS = {
     chipDetail: 2.8,       // that detail's strength
     chipEdges: 0,          // sharpening of the camera image's edges, 0 off
     chipTexture: 0.5,      // share of the fine detail kept even where it may be noise, 0..0.5
+    grey: false,           // black and white: fewer passes, no denoisers (chip mode only)
+    frames: false,         // colour detail gathered over several frames, see MFGREY (chip mode only)
     debugSkip: 0,
     captureOnly: false,  // normal colour mode: decode nothing, only take pictures
     poseCopy: false,  // true: the old pose fix (a copy of the uniform block; panels judder)  // timing tests only: 1 keeps the camera's texture, 2 its pose block
@@ -700,14 +702,14 @@ void main() {
 // CHIPENERGY, per cell: the mean square of CHIPDETAIL's differences, averaged over 2x2
 // pixels (about what OUTCHIP shows of them), and what the sensor's noise alone would
 // make of it; and the camera image's chroma (which has one value per cell), smoothed.
+// The chip's light to the normal mode's (see OUTCHIP). The chip keeps its shadows below
+// video black (16), down to about 6: pictureLight is negative there.
 const LIKE_NORMAL = `
-float likeNormal(float y) { return y + 0.042 * y / (y + 0.005) * (1.0 - y * y * y) + 0.19 * y * (1.0 - y) * (1.0 + 0.8 * y); }
-float pictureLight(float y) { return max(y * (255.0 / 219.0) - 16.0 / 219.0, 0.0); }
-// The brightness to show for the chip's, y, given a smooth guess of it.
-float fill(float y, float guess) {
-    float half_step = 0.007 * (1.0 - smoothstep(0.02, 0.06, y));
-    return clamp(guess, likeNormal(max(y - half_step, 0.0)), likeNormal(y + half_step));
+float likeNormal(float y) {
+    if (y < 0.02) return max(0.03104 + y * (1.1141 + y * (10.379 - 11.804 * y)), 0.0) * smoothstep(-0.055, -0.039, y);
+    return y + 0.042 * y / (y + 0.005) * (1.0 - y * y * y) + 0.19 * y * (1.0 - y) * (1.0 + 0.8 * y);
 }
+float pictureLight(float y) { return y * (255.0 / 219.0) - 16.0 / 219.0; }
 `;
 const CHIPENERGY = HEADER + LIKE_NORMAL + `
 uniform highp sampler2D groups, detail;
@@ -739,36 +741,236 @@ void main() {
         }
     }
     float light = pictureLight(here.x), shown = likeNormal(light);
-    if (mixing.x > 0.0) {
-        if (light < 0.06) {
-            // Single cells are mostly noise here: the mean of 32 around, and the higher the
-            // sensor's gain, the more the chip's own brightness counts.
-            vec4 near = vec4(0.0);
-            for (int i = 0; i < 4; i++) {
-                vec2 side = vec2((i & 1) == 0 ? 1.0 : -1.0, i < 2 ? 1.0 : -1.0) / vec2(1164.0, 874.0);
-                near += textureLod(groups, uv + 1.5 * side, 0.0) + textureLod(groups, uv + (i == 1 || i == 2 ? vec2(3.5, 0.5) : vec2(0.5, 3.5)) * side, 0.0);
-            }
-            float u = 2.75 * (sqrt(max(dot(near, vec4(0.03125)), 0.0)) - 0.0576), gain = noise.y / 3.06e-3;
-            shown = fill(light, mix(shown, 0.5 * (u + sqrt(u * u + 1e-4)), 1.0 / (1.0 + 0.15 * gain * gain)));
-        }
-    }
     float made = 0.25 * dot((noise.x + noise.y * level) / (own * own), vec4(0.25));
     // Faint texture cannot be told from noise and would be smoothed away: keep a share of
     // everything (mixing.z), except in the dark, where it is all noise.
     float keep = mixing.z * smoothstep(0.04, 0.16, shown);
+    // The chip's own tint: a step at video black, 3-4 steps in its darkest shadows.
+    float deep = clamp(-light / 0.036, 0.0, 1.0);
+    vec2 purple = vec2(1.1, 1.2) * (1.0 - smoothstep(0.0, 0.08, light)) + vec2(2.6, 2.0) * deep * deep;
     o = vec4(clamp(1.0 - mixing.y * made / max(sum / 9.0, 1e-6), keep, 1.0), shown,
-        // Colour strength of the normal mode; near black the chip's is a step off towards purple.
-        128.0 / 255.0 + mix(1.4, 1.15, smoothstep(0.04, 0.14, shown)) * min(45.0 * shown, 1.0) * (all.xy / all.z - 128.0 / 255.0 - vec2(1.1, 1.2) / 255.0 * (1.0 - smoothstep(0.0, 0.08, light))));
+        // Colour strength of the normal mode.
+        128.0 / 255.0 + mix(1.4, 1.15, smoothstep(0.04, 0.14, shown)) * min(45.0 * shown, 1.0) * (all.xy / all.z - 128.0 / 255.0 - purple / 255.0));
 }`;
+// Colour from several frames (settings.frames, chip mode). One raw frame holds red and
+// blue only on every other 2x2 group, so fine coloured things come out pale with false
+// colours around them. Head motion shifts the pattern over the scene from frame to frame;
+// a colour picture carried along with the scene fills the gaps.
+// Only the middle of the picture (AREA, the same as SHARP_ONLY in colour_decode.c, about
+// 64 degrees each way): fine colour is not seen further out, and the GPU has no more time.
+//   MFGREY    brightness per 4x4 cell without the colour pattern, its slopes, mip levels
+//   MFMOTION  where each 8x8 cells were in the last frame: Lucas-Kanade, coarse to fine
+//   MFSMOOTH  the same, weighted by how sure each place is
+//   MFDIFF    what differs from the last frame once moved there, and how much lighter it is;
+//             the range of colours around. One value per 2x2 cells
+//   MFCARRY   the colour so far moved to its new place (xy), how far to trust it (w), and
+//             the raw group minus that colour (z). With the right colour z is a plain
+//             brightness picture; a pattern left in it is the colour's error.
+//   MFUPDATE  corrects the colour with a trained 4x4 filter of z; also the chroma to show
+//   MFWIDE    how far that chroma is from the chip's on average, per 32x32 cells
+// Colour is two values per 2x2 raw group: the cell's last and first colour (red and blue
+// on the left camera, the other way round on the right) minus L = (R + 2 G + B) / 4,
+// white balanced with fixed gains. Cells are 1164x874, groups 2328x1748.
+const MF_COMMON = HEADER + `
+const vec2 CELLS = vec2(1164.0, 874.0);
+const vec2 NODES = vec2(146.0, 110.0);  // one motion value per 8x8 cells
+const vec4 AREA = vec4(291.0, 145.0, 873.0, 729.0);  // cells: left, top, right, bottom
+layout(location = 28) uniform vec4 balance;  // white balance of a cell's four groups
+`;
+const MFGREY = MF_COMMON + `
+uniform highp sampler2D groups;
+layout(location = 0) out vec4 o;
+float grey(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(CELLS) - 1);
+    return sqrt(max(0.25 * 959.0 * dot(texelFetch(groups, p, 0), balance), 0.0) + 6.0);  // even noise
+}
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    o = vec4(grey(p), 0.5 * (grey(p + ivec2(1, 0)) - grey(p - ivec2(1, 0))), 0.5 * (grey(p + ivec2(0, 1)) - grey(p - ivec2(0, 1))), 1.0);
+}`;
+const MFMOTION = MF_COMMON + `
+uniform highp sampler2D now, before, coarser;
+layout(location = 29) uniform vec4 stage;  // mip level, 1 if a coarser motion exists
+layout(location = 0) out vec4 o;           // motion in cells (now(p) = before(p + motion)), mismatch, certainty
+void main() {
+    float size = exp2(stage.x);
+    vec2 at = gl_FragCoord.xy * 8.0;
+    vec2 motion = stage.y > 0.5 ? texture(coarser, gl_FragCoord.xy / NODES).xy : vec2(0.0);
+    float n = 1e-4, sd = 0.0, sdd = 0.0;
+    vec2 sg = vec2(0.0), sgd = vec2(0.0);
+    vec3 sgg = vec3(0.0);
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+        vec2 away = 2.4 * vec2(float(i), float(j)), p = at + away * size, q = p + motion;
+        vec2 edge = min(min(p, CELLS - p), min(q, CELLS - q));
+        float w = exp(-0.05 * dot(away, away)) * step(1.0, min(edge.x, edge.y));
+        vec3 a = textureLod(now, p / CELLS, stage.x).xyz;
+        float d = a.x - textureLod(before, q / CELLS, stage.x).x;
+        n += w; sd += w * d; sdd += w * d * d;
+        sg += w * a.yz; sgd += w * d * a.yz; sgg += w * vec3(a.y * a.y, a.y * a.z, a.z * a.z);
+    }
+    // Without the mean difference: the light may have changed.
+    sgg -= vec3(sg.x * sg.x, sg.x * sg.y, sg.y * sg.y) / n; sgd -= sg * sd / n;
+    sgg.xz += 0.004 * n;
+    float det = max(sgg.x * sgg.z - sgg.y * sgg.y, 1e-9);
+    motion += clamp(vec2(sgg.z * sgd.x - sgg.y * sgd.y, sgg.x * sgd.y - sgg.y * sgd.x) / det, -1.5 * size, 1.5 * size);
+    o = vec4(clamp(motion, -200.0, 200.0), max(sdd - sd * sd / n, 0.0) / n, det / (sgg.x + sgg.z) / n);
+}`;
+const MFSMOOTH = MF_COMMON + `
+uniform highp sampler2D coarser;
+layout(location = 0) out vec4 o;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 own = texelFetch(coarser, p, 0);
+    vec3 sum = vec3(0.0);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        vec4 m = texelFetch(coarser, clamp(p + ivec2(i, j), ivec2(0), ivec2(NODES) - 1), 0);
+        sum += vec3(m.xy, 1.0) * (m.w + 1e-4) / (m.z + 0.05) * (i == 0 && j == 0 ? 2.0 : 1.0);
+    }
+    o = vec4(sum.xy / sum.z, own.zw);
+}`;
+const MFDIFF = MF_COMMON + `
+uniform highp sampler2D now, before, motion, groups;
+layout(location = 29) uniform vec4 slack;  // how far a carried colour may lie outside this frame's: share of their range, of the brightness, noise
+layout(location = 0) out vec4 o;       // difference to the last frame, how steep the picture is, light change, brightness
+layout(location = 1) out vec4 limits;  // lowest and highest colour around, in this frame
+void main() {
+    vec2 here = 2.0 * gl_FragCoord.xy, there = here + texture(motion, here / CELLS).xy;
+    // Changed light (lamps flicker, exposure moves): the colour scales with it.
+    float a = textureLod(now, here / CELLS, 3.0).x, b = textureLod(before, there / CELLS, 3.0).x;
+    float gain = clamp((a * a - 2.0) / (b * b - 2.0), 0.5, 2.0);
+    // The mean over about 4x4 cells: small misplacements on edges and text cancel out.
+    o = vec4(0.0, 0.0, gain, 0.0);
+    for (int i = 0; i < 4; i++) {
+        vec2 to = vec2((i & 1) == 0 ? -1.0 : 1.0, i < 2 ? -1.0 : 1.0);
+        vec3 n = textureLod(now, (here + to) / CELLS, 0.0).xyz, m = textureLod(before, (there + to) / CELLS, 0.0).xyz;
+        o += 0.25 * vec4(n.x - sqrt(max((m.x * m.x - 6.0) * gain, 0.0) + 6.0), max(dot(n.yz, n.yz), dot(m.yz, m.yz)), 0.0, n.x);
+    }
+    // Colour carried to a wrong place would linger, most of all in the dark.
+    vec2 low = vec2(9.0), high = vec2(-9.0);
+    float light = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 to = i == 4 ? vec2(0.0) : vec2((i & 1) == 0 ? -1.4 : 1.4, i < 2 ? -1.4 : 1.4);
+        vec4 q = balance * textureLod(groups, (here + to) / CELLS, 0.0);
+        float l = 0.25 * (q.x + q.y + q.z + q.w);
+        low = min(low, q.wx - l); high = max(high, q.wx - l); light += 0.2 * l;
+    }
+    vec2 more = slack.x * (high - low) + slack.y * max(light, 0.0) + slack.z;
+    limits = vec4(low - more, high + more);
+}`;
+const MFCARRY = MF_COMMON + `
+uniform highp sampler2D groups, diff, limits, motion, last;
+layout(location = 29) uniform vec4 trusting;  // 1 if there is a last frame, noise of the grey picture, tolerance on edges, -
+layout(location = 0) out vec4 o;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy), odd = p & 1;
+    vec2 at = 0.5 * vec2(p) + 0.5;
+    // This frame alone: each colour read bilinearly at its own groups' places.
+    vec4 q = balance * vec4(textureLod(groups, at / CELLS, 0.0).x, textureLod(groups, (at - vec2(0.5, 0.0)) / CELLS, 0.0).y,
+        textureLod(groups, (at - vec2(0.0, 0.5)) / CELLS, 0.0).z, textureLod(groups, (at - 0.5) / CELLS, 0.0).w);
+    vec2 colour = q.wx - 0.25 * (q.x + q.y + q.z + q.w);
+    float trust = 0.0;
+    vec2 here = 0.5 * gl_FragCoord.xy, there = here + texture(motion, here / CELLS).xy, edge = min(there - AREA.xy, AREA.zw - there);
+    if (trusting.x > 0.5 && min(edge.x, edge.y) > 1.0) {
+        // Something else is there now (a hand, an edge that hid it): start again. Every
+        // needless restart costs the colour detail of that place.
+        vec4 d = textureLod(diff, here / CELLS, 0.0), within = textureLod(limits, here / CELLS, 0.0);
+        float bound = trusting.y + 0.0012 * d.w * d.w + trusting.z * d.y;
+        trust = 1.0 - smoothstep(bound, 2.0 * bound, d.x * d.x);
+        // Bilinear: the blur of moving it 24 times a second is what MFUPDATE corrects anyway.
+        vec2 old = clamp(d.z * textureLod(last, there / CELLS, 0.0).xy, within.xy, within.zw);
+        if (!(abs(old.x) + abs(old.y) < 8.0)) { old = colour; trust = 0.0; }
+        colour = mix(colour, old, trust);
+    }
+    vec4 mine = texelFetch(groups, p >> 1, 0) * balance;
+    float value = odd.y == 0 ? (odd.x == 0 ? mine.x - colour.y : mine.y + 0.5 * (colour.x + colour.y))
+        : (odd.x == 0 ? mine.z + 0.5 * (colour.x + colour.y) : mine.w - colour.x);
+    o = vec4(colour, value, trust);
+}`;
+const MFUPDATE = MF_COMMON + LIKE_NORMAL + `
+uniform highp sampler2D carry;
+uniform highp __samplerExternal2DY2YEXT cam;
+// Per phase in the cell (4) and gather (4): [first frame x, y, later frames x, y].
+layout(location = 40) uniform vec4 taps[64];
+layout(location = 30) uniform vec4 look;   // 1: the cell's first colour is red (right camera); noise of the colour: variance at black, per level
+// Weights of the brightness around: 1 2 1 each way, in textureGather's order.
+const vec4 near[4] = vec4[4](vec4(0.125, 0.25, 0.125, 0.0625), vec4(0.125, 0.0, 0.0, 0.0625), vec4(0.0, 0.0, 0.125, 0.0625), vec4(0.0, 0.0, 0.0, 0.0625));
+layout(location = 0) out vec2 o;
+layout(location = 1) out vec4 chroma;
+const vec3 LIGHT = vec3(0.2126, 0.7152, 0.0722);
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec2 size = 2.0 * CELLS;
+    vec4 own = texelFetch(carry, p, 0);
+    int k = 16 * ((p.x & 1) + 2 * (p.y & 1));
+    vec4 fix = vec4(0.0);
+    float around = 0.0;
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        vec4 g = textureGather(carry, (vec2(p) + vec2(float(2 * i), float(2 * j))) / size, 2);
+        fix += vec4(dot(taps[k], g), dot(taps[k + 1], g), dot(taps[k + 2], g), dot(taps[k + 3], g));
+        around += dot(near[2 * j + i], g);
+        k += 4;
+    }
+    o = own.xy + mix(fix.xy, fix.zw, own.w);
+    // As the chip shows it: its matrix, tone curve and colour strength (fitted on paired
+    // frames, all hues within a few steps of 255), at the chip's own brightness; then the
+    // strength CHIPENERGY gives colour. Near black the ratio to the brightness is noise.
+    float y = 255.0 * texture(cam, gl_FragCoord.xy / size).x;
+    // Colour speckle: a difference to the mean around that noise explains is not shown.
+    vec2 mean = 0.25 * (textureLod(carry, (gl_FragCoord.xy + vec2(-1.0, -1.0)) / size, 0.0).xy + textureLod(carry, (gl_FragCoord.xy + vec2(1.0, -1.0)) / size, 0.0).xy
+        + textureLod(carry, (gl_FragCoord.xy + vec2(-1.0, 1.0)) / size, 0.0).xy + textureLod(carry, (gl_FragCoord.xy + vec2(1.0, 1.0)) / size, 0.0).xy);
+    vec2 detail = o - mean;
+    float noise = look.y + look.z * max(around, 0.0);
+    vec2 part = (mean + detail * smoothstep(1.0, 9.0, dot(detail, detail) / noise)) * around / (around * around + 7e-6);
+    if (look.x > 0.5) part = part.yx;
+    vec3 rgb = max(mat3(1.199, -0.216, 0.009, -0.119, 1.281, -0.728, -0.174, -0.065, 1.741) * (1.0 + vec3(part.x, -0.5 * (part.x + part.y), part.y)), 0.02);
+    rgb *= max(pow(max(y + 123.5, 1.0) / 72.83, 4.183) - 13.76, 0.5) / dot(rgb, LIGHT);
+    rgb = 72.83 * pow(rgb + 13.76, vec3(0.2391)) - 123.5;
+    vec2 uv = 1.0228 * (rgb.zx - dot(rgb, LIGHT)) / vec2(1.8556, 1.5748);
+    uv = mat2(1.323, -0.056, -0.188, 1.389) * uv * (1.0 - 0.0024 * min(length(uv), 100.0));
+    float shown = likeNormal(pictureLight(y / 255.0));
+    chroma = vec4((128.0 + mix(1.4, 1.15, smoothstep(0.04, 0.14, shown)) * min(45.0 * shown, 1.0) * uv) / 255.0, 0.0, 1.0);
+}`;
+const MFWIDE = MF_COMMON + `
+uniform highp sampler2D energy, chroma;
+layout(location = 0) out vec4 o;
+void main() {
+    vec2 sum = vec2(0.0);
+    for (int i = 0; i < 64; i++) {
+        vec2 p = clamp(32.0 * floor(gl_FragCoord.xy) + 4.0 * vec2(float(i & 7), float(i >> 3)) + 2.0, AREA.xy + 2.0, AREA.zw - 2.0) / CELLS;
+        sum += textureLod(energy, p, 0.0).zw - textureLod(chroma, p, 0.0).xy;
+    }
+    o = vec4(sum / 64.0, 0.0, 1.0);
+}`;
+// MFUPDATE's filters, times 10000: per place in the cell and textureGather the weights for
+// a colour seen for the first time (x, y), then for one carried along (x, y). Least squares
+// on simulated head motion over photos and coloured text, 0.25 raw pixels of motion error.
+const MF_TAPS = [
+    280, 8014, 67, -2099, 5591, -32489, 5637, 2469, -56, -423, -146, 251, -402, 1281, -370, 31,
+    166, 991, -215, -2508, 5857, -1239, 377, 2783, -20, -10, -86, 245, -565, 160, 77, 5,
+    -411, 926, 81, -2207, 683, -1524, 6093, 2314, -95, -43, -81, 256, 114, 109, -508, 10,
+    -427, 284, -232, -2722, 692, -56, 439, 2376, -68, -1, -102, 379, 90, -66, 87, -57,
+    2985, 3986, -7314, 1257, -6123, 3004, 3322, 1134, -116, -457, 746, -196, 580, -904, -202, 20,
+    3887, -775, 742, 760, -14254, 1887, 804, 2489, -207, 165, -52, -214, 708, -218, 19, 78,
+    433, 807, -11302, 2013, 812, 5, 3491, 692, 67, -342, 830, -100, -102, 233, -227, 3,
+    849, -349, 268, 1747, -1121, 398, 685, 2775, 5, 17, 42, -187, -22, 9, 5, 17,
+    -7361, 4655, 2515, 1514, 3070, 2222, -5258, 874, 715, -403, -200, -160, -213, -997, 722, -1,
+    -12093, 1371, 461, 2183, 3570, -420, 866, 423, 821, -307, 61, -99, -256, 156, -31, -43,
+    788, -365, 2604, 1093, 653, 1457, -11978, 2072, -35, 146, -258, -174, 13, -214, 770, 80,
+    -221, -38, 650, 2239, 580, 169, -535, 2238, -5, 43, 3, -151, -13, -12, 18, 23,
+    5469, -27807, 5283, 1618, -229, 5897, -179, -1147, -430, 1759, -501, 20, -108, -782, -36, 281,
+    5768, -816, 345, 1506, 92, 783, -208, -1373, -535, 124, 97, -63, -107, 4, -81, 342,
+    413, -1004, 5487, 1500, -24, 563, 422, -1652, 108, 82, -608, -27, -42, -12, 21, 248,
+    391, -27, 195, 1682, 230, 302, 248, -3727, 86, -54, 63, -122, -39, -20, -22, 354
+];
 // OUTCHIP: the camera's image (video range, as the compositor reads it) times the raw frame's detail, as far as there
 // is more of it than noise.
 //
-// The chip's picture is darker than the normal mode's: its black point sits higher and its
-// light is about half. likeNormal() maps its brightness onto the normal mode's (measured on
-// both pictures of one scene; the same for both cameras and all over the lens). What the
-// chip rounds to its lowest steps comes from the raw frame's own brightness, kept within
-// the step the chip gave. energy.y is that brightness per cell: mixing.w sharpens edges
-// against it, as the normal mode's own processing does.
+// The chip's picture is darker than the normal mode's: its black point is lower, so most
+// of its shadows lie below video black, and its light is about half. likeNormal() maps its
+// brightness onto the normal mode's: measured on both pictures of one scene at night and,
+// for the shadows, of a dark room with a bright window (2026-12-30; within a level there).
+// energy.y is that brightness per cell: mixing.w sharpens edges against it, as the normal
+// mode's own processing does.
 const OUTCHIP = HEADER + LIKE_NORMAL + `
 uniform highp __samplerExternal2DY2YEXT cam, prevImg;
 uniform highp sampler2D detail, energy;
@@ -777,7 +979,7 @@ layout(location = 30) uniform vec4 mixing;  // strength, noise factor, brightnes
 layout(yuv) out vec4 color;
 void main() {
     vec2 uv = gl_FragCoord.xy / vec2(OUT_W, OUT_H);
-    mediump float lum = max(texture(cam, uv).x * (255.0 / 219.0) - 16.0 / 219.0, 0.0), share = 1.0;
+    mediump float share = 1.0;
     highp vec4 e = textureLod(energy, uv, 0.0);
     if (mixing.x > 0.0) {
         highp float x = uv.x * 4656.0, first = floor((x - 2.0) * 0.25);
@@ -787,16 +989,53 @@ void main() {
         mediump float d = 2.0 * (dot(a, wa) + dot(b, wb)) / dot(wa + wb, vec4(1.0)) - 1.0;
         share = clamp(1.0 + mixing.x * d * e.x, 0.45, 2.5);
     }
-    highp float shown = lum < 0.06 ? fill(lum, e.y) : likeNormal(lum);
+    highp float shown = likeNormal(pictureLight(texture(cam, uv).x));
     // Darkens by half at most: more draws black outlines around bright things.
     shown = max(shown + mixing.w * (0.65 * smoothstep(0.03, 0.12, e.y) + 0.35 * e.x) * (shown - e.y), 0.5 * shown);
-    lum = clamp(tone(shown, mixing.z) * share, 0.0, 1.0);
+    mediump float lum = clamp(tone(shown, mixing.z) * share, 0.0, 1.0);
     if (temporal.y > 0.5) {
         float prev = clamp((texelFetch(prevImg, ivec2(gl_FragCoord.xy), 0).x - 16.0 / 255.0) * (255.0 / 219.0), lum - 0.06, lum + 0.06);
         lum = mix(lum, prev, temporal.x * (1.0 - smoothstep(temporal.z, temporal.w, abs(lum - prev))));
     }
     // Video range (luma 16..235, chroma 16..240 of 255): the compositor's sampler expands it.
     color = vec4((16.0 + 219.0 * lum) / 255.0, clamp((e.zw - 128.0 / 255.0) * clamp(share, 0.5, 1.5) + 128.0 / 255.0, 16.0 / 255.0, 240.0 / 255.0), 1.0);
+}`;
+// OUTCHIP without the temporal denoiser: its unused half would cost registers.
+const OUTCHIP_PLAIN = (() => {
+    const old = OUTCHIP.indexOf('    if (temporal.y > 0.5) {'), rest = OUTCHIP.indexOf('    // Video range', old);
+    return (OUTCHIP.slice(0, old) + OUTCHIP.slice(rest)).replace(', prevImg;', ';').replace(/^.*vec4 temporal;.*$/m, '');
+})();
+// The same with the colour gathered over several frames, in the middle (AREA), fading into
+// the chip's own towards its border. The chip's colour stays the measure for everything
+// wider than about 3 degrees (its white balance, its shading): MFWIDE.
+const OUTFRAMES = OUTCHIP_PLAIN.replace('sampler2D detail, energy;', 'sampler2D detail, energy, chroma, wide;')
+    .replace('    // Video range', `    highp vec2 border = min(uv - vec2(0.25, 1.0 / 6.0), vec2(0.75, 5.0 / 6.0) - uv);
+    // Where it hardly differs from the chip's smooth colour, the difference is mostly noise.
+    highp vec2 gain = textureLod(chroma, uv, 0.0).xy + textureLod(wide, uv * vec2(1164.0, 874.0) / vec2(1184.0, 896.0), 0.0).xy - e.zw;
+    e.zw += gain * smoothstep(0.0098, 0.0275, length(gain)) * smoothstep(0.004, 0.03, min(border.x, border.y));
+    // Video range`);
+// OUTGREY (settings.grey, with chip): OUTCHIP in black and white, for the least GPU work.
+// CHIPENERGY does not run, so the detail is not weighed against the noise: mixing.y is
+// the share of all of it that shows, none of it near black.
+const OUTGREY = HEADER + LIKE_NORMAL + `
+uniform highp __samplerExternal2DY2YEXT cam;
+uniform highp sampler2D detail;
+layout(location = 30) uniform vec4 mixing;  // strength, share, brightness
+layout(yuv) out vec4 color;
+void main() {
+    vec2 uv = gl_FragCoord.xy / vec2(OUT_W, OUT_H);
+    highp float shown = likeNormal(pictureLight(texture(cam, uv).x));
+    mediump float share = 1.0;
+    if (mixing.x > 0.0) {
+        highp float x = uv.x * 4656.0, first = floor((x - 2.0) * 0.25);
+        mediump float u = x - 4.0 * first;
+        mediump vec4 wa = max(1.0 - 0.75 * abs(vec4(0.5, 1.5, 2.5, 3.5) - u), 0.0), wb = max(1.0 - 0.75 * abs(vec4(4.5, 5.5, 6.5, 7.5) - u), 0.0);
+        mediump vec4 a = textureLod(detail, vec2((first + 0.5) / 1164.0, uv.y), 0.0), b = textureLod(detail, vec2((first + 1.5) / 1164.0, uv.y), 0.0);
+        mediump float d = 2.0 * (dot(a, wa) + dot(b, wb)) / dot(wa + wb, vec4(1.0)) - 1.0;
+        share = clamp(1.0 + mixing.x * mixing.y * smoothstep(0.04, 0.16, shown) * d, 0.45, 2.5);
+    }
+    highp float lum = clamp(tone(shown, mixing.z) * share, 0.0, 1.0);
+    color = vec4((16.0 + 219.0 * lum) / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0);
 }`;
 const SHOT = `#version 310 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -949,7 +1188,7 @@ owner.writePointer(context);
 const workerLock = Memory.alloc(64), workerWake = Memory.alloc(64);
 workerLock.writeByteArray(new Uint8Array(64)); workerWake.writeByteArray(new Uint8Array(64));
 if (pthreadMutexInit(workerLock, ptr(0)) !== 0 || pthreadCondInit(workerWake, ptr(0)) !== 0) throw Error('Worker lock failed');
-const programs = new Array(26).fill(0), fbos = new Array(23).fill(0), textures = new Array(32).fill(0);
+const programs = new Array(27).fill(0), fbos = new Array(23).fill(0), textures = new Array(32).fill(0);
 // Raw colour: the helper's socket and buffers (raw_connect / raw_release, worker thread).
 const rawViews = [];
 let rawSocket = -1;
@@ -1076,8 +1315,8 @@ function initialize() {
             programs[22] = link(CHIPDETAIL, {raw: 10, groups: 7});
             programs[23] = link(CHIPENERGY, {cam: 15, groups: 7, detail: 9});
             programs[24] = link(OUTCHIP, {cam: 15, prevImg: 5, detail: 9, energy: 11});
-            const old = OUTCHIP.indexOf('    if (temporal.y > 0.5) {'), rest = OUTCHIP.indexOf('    // Video range', old);
-            programs[25] = link((OUTCHIP.slice(0, old) + OUTCHIP.slice(rest)).replace(', prevImg;', ';').replace(/^.*vec4 temporal;.*$/m, ''), {cam: 15, detail: 9, energy: 11});
+            programs[25] = link(OUTCHIP_PLAIN, {cam: 15, detail: 9, energy: 11});
+            programs[26] = link(OUTGREY, {cam: 15, detail: 9});
             // OUTRAW without the temporal denoiser: its unused half would cost registers.
             const start = OUTRAW.indexOf('    if (temporal.y > 0.5) {'), end = OUTRAW.indexOf('    mediump float yr');
             programs[17] = link((OUTRAW.slice(0, start) + OUTRAW.slice(end)).replace(/^.*(prevImg|vec4 temporal);.*$/gm, ''), {cam: 15, luma: 9, stats: 11, pixels: 7, wb: 8, colour: 6, curve: 4});
@@ -1220,6 +1459,8 @@ function applySettings() {
     api.lensRadius(settings.lensRadius);
     api.cameraDetail(settings.cameraDetail);
     api.chip(settings.chip && settings.raw ? 1 : 0, settings.chipDetail, settings.chipEdges, settings.chipTexture);
+    api.grey(settings.grey ? 1 : 0);
+    api.frames(settings.frames && settings.chip && settings.raw ? 1 : 0);
     api.removeDots(settings.removeDots ? 1 : 0);
     api.captureOnly(settings.captureOnly ? 1 : 0);
     api.poseCopy(settings.poseCopy ? 1 : 0);
@@ -1232,6 +1473,50 @@ function applySettings() {
 
 // Raw colour, on the worker thread in our context: connect to headset/rawcolour.cpp
 // (abstract socket, wire format in headset/rawcolour.h) and import its raw views.
+// Colour from several frames (MF*): its programs and images are made when it is first
+// switched on and freed when it is switched off, about 130 MB. Worker thread. If anything
+// fails, the picture stays as it is without it.
+const framesMade = {programs: [], textures: [], fbos: []};
+function framesFree() {
+    const allowGl = getContext().equals(own);
+    for (const id of framesMade.programs) if (allowGl) G.delProgram(id);
+    for (const id of framesMade.textures) if (allowGl) { scratch.writeU32(id); G.delTex(1, scratch); }
+    for (const id of framesMade.fbos) if (allowGl) { scratch.writeU32(id); G.delFbo(1, scratch); }
+    framesMade.programs = []; framesMade.textures = []; framesMade.fbos = [];
+}
+function framesMake() {
+    try {
+        const program = (source, samplers) => { framesMade.programs.push(link(source, samplers)); };
+        const image = (internal, width, height, levels, linear = true) => {
+            const id = texture2d(internal, width, height, linear, levels);
+            framesMade.textures.push(id);
+            if (levels > 1) G.param(0x0de1, 0x2801, 0x2701);           // linear, nearest mip level
+            return id;
+        };
+        const target = images => { framesMade.fbos.push(framebuffer(images)); };
+        program(MFGREY, {groups: 7});
+        program(MFMOTION, {now: 0, before: 1, coarser: 2});
+        program(MFSMOOTH, {coarser: 2});
+        program(MFDIFF, {now: 0, before: 1, motion: 2, groups: 7});
+        program(MFCARRY, {motion: 2, diff: 3, limits: 4, last: 5, groups: 7});
+        program(MFUPDATE, {carry: 6, cam: 15});
+        program(MFWIDE, {energy: 11, chroma: 12});
+        program(OUTFRAMES, {cam: 15, detail: 9, energy: 11, chroma: 12, wide: 13});
+        // Three of each: one per eye, and one to write the next into.
+        for (let i = 0; i < 3; i++) target([image(0x881a, 1164, 874, 5)]);                      // grey, slopes
+        const chroma = image(0x822b, 2328, 1748, 1);                                         // RG8
+        for (let i = 0; i < 3; i++) target([image(0x822f, 2328, 1748, 1), chroma]);             // RG16F colour
+        for (let i = 0; i < 2; i++) target([image(0x881a, 146, 110, 1)]);                       // motion
+        target([image(0x881a, 582, 437, 1), image(0x881a, 582, 437, 1)]);                   // difference, limits
+        target([image(0x881a, 2328, 1748, 1)]);                                             // carried
+        target([image(0x881a, 37, 28, 1)]);                                                 // chroma against the chip's
+        G.bindFbo(0x8ca9, 0);
+        api.framesReady(u32s(framesMade.programs), u32s(framesMade.fbos), u32s(framesMade.textures), floats(MF_TAPS.map(v => v / 10000)));
+    } catch (error) {
+        framesFree();
+        send({kind: 'frames', error: String(error)});
+    }
+}
 function rawRelease() {
     const allowGl = getContext().equals(own);
     for (const view of rawViews) {
@@ -1300,6 +1585,7 @@ function cleanup() {
     if (disposed) return;
     disposed = true;
     rawRelease();
+    framesFree();
     const allowGl = getContext().equals(own);
     for (let i = 0; i < textures.length; i++) {
         if (allowGl && textures[i]) { scratch.writeU32(textures[i]); G.delTex(1, scratch); }
@@ -1328,15 +1614,18 @@ const initializeCallback = new NativeCallback(initialize, 'void', []);
 const cleanupCallback = new NativeCallback(cleanup, 'void', []);
 const rawConnectCallback = new NativeCallback(rawConnect, 'void', []);
 const rawReleaseCallback = new NativeCallback(rawRelease, 'void', []);
+const framesMakeCallback = new NativeCallback(framesMake, 'void', []);
+const framesFreeCallback = new NativeCallback(framesFree, 'void', []);
 const shadingRate = getProc(Memory.allocUtf8String('glShadingRateQCOM'));
 const imports = {control, initialize_resources: initializeCallback, release_resources: cleanupCallback,
     raw_connect: rawConnectCallback, raw_release: rawReleaseCallback,
+    frames_make: framesMakeCallback, frames_free: framesFreeCallback,
     render_context: owner, worker_lock: workerLock, worker_wake: workerWake,
     glShadingRateQCOM: shadingRate.isNull() ? gl.getExportByName('glFlush') : shadingRate,  // without it never called
     glQueryCounterEXT: getProc(Memory.allocUtf8String('glQueryCounterEXT')),
     glGetQueryObjectui64vEXT: getProc(Memory.allocUtf8String('glGetQueryObjectui64vEXT'))};
 for (const name of ['eglGetCurrentContext', 'eglMakeCurrent']) imports[name] = egl.getExportByName(name);
-for (const name of ['clock_gettime', 'pthread_create', 'pthread_join', 'pthread_mutex_lock', 'pthread_mutex_unlock',
+for (const name of ['clock_gettime', 'pthread_create', 'pthread_join', 'pthread_self', 'pthread_mutex_lock', 'pthread_mutex_unlock',
     'pthread_cond_signal', 'pthread_cond_timedwait', 'recv', 'poll', '__errno'])
     imports[name] = libc.getExportByName(name);
 for (const name of ['glGetIntegerv', 'glIsEnabled', 'glIsTexture', 'glEnable', 'glDisable', 'glGetUniformLocation',
@@ -1378,6 +1667,9 @@ api = {
     cameraDetail: fn('set_camera_detail', 'void', ['float']),
     chip: fn('set_chip', 'void', ['uint', 'float', 'float', 'float']),
     removeDots: fn('set_remove_dots', 'void', ['int']),
+    grey: fn('set_grey', 'void', ['uint']),
+    frames: fn('set_frames', 'void', ['uint']),
+    framesReady: fn('frames_ready', 'void', ['pointer', 'pointer', 'pointer', 'pointer']),
     lensRadius: fn('set_lens_radius', 'void', ['float']),
     cameraView: fn('set_camera_view', 'void', ['uint']),
     debugSkip: fn('set_debug_skip', 'void', ['uint']),
@@ -1405,7 +1697,8 @@ function stats() {
             disagree: v[39], offline: v[40], connects: v[41], textures: [v[42], v[43]],
             passUs: v.slice(44, 47).map(ns => Math.round(ns / 1000)),
             gain: [v[49] % 4294967296 / 1000, Math.floor(v[49] / 4294967296) / 1000],
-            exposureMs: [v[50] % 4294967296 / 1000, Math.floor(v[50] / 4294967296) / 1000]} : undefined};
+            exposureMs: [v[50] % 4294967296 / 1000, Math.floor(v[50] / 4294967296) / 1000],
+            frames: {state: ['off', 'on', 'failed'][v[51] % 4], pictures: Math.floor(v[51] / 4)}} : undefined};
 }
 // Stop substituting, let a draw in progress finish, then end the worker (it
 // frees its GL objects) and our context. With force (script unload) the worker

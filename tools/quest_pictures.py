@@ -103,6 +103,34 @@ def find_headset(wanted):
     return quests[0]
 
 
+def connect(serial):
+    """The headset with a root shell and the app's helpers in place."""
+    serial = find_headset(serial)
+    headset = Headset(serial)
+
+    if ':' in serial:
+        subprocess.run(['adb', 'connect', serial], capture_output=True, timeout=30)
+    code, uid = headset.shell('id -u', timeout=30)
+    if code or uid != '0':
+        raise SystemExit(f'No root adb shell on {serial}: press Root Now in Singularity')
+    LAST.parent.mkdir(parents=True, exist_ok=True)
+    LAST.write_text(serial, encoding='utf-8')
+    # The app stages its helpers when a button needs them; missing ones come from this
+    # repository's build (tools/build_headset.py).
+    for name in HELPERS:
+        code, _ = headset.shell(f'[ -f {BASE}/{name} ]')
+        if not code:
+            continue
+        if not (BUILD / name).is_file():
+            raise SystemExit(f'{BASE}/{name} is missing: press Full-res setup and a full-size colour button in the app once')
+        headset.shell(f'mkdir -p {BASE} && chmod 700 {BASE}')
+        subprocess.run(['adb', '-s', serial, 'push', str(BUILD / name), f'{BASE}/{name}'], check=True,
+                       capture_output=True, timeout=300)
+        headset.shell(f'chmod {"644" if name.endswith(".so") or name.endswith(".sh") else "700"} {BASE}/{name}')
+        print(f'Copied {name} to the headset')
+    return headset
+
+
 def turn_upright(path):
     """The front (IR) cameras are mounted turned by 90 degrees (both the same way):
     their frames have the top of the scene on the left. Turn the picture clockwise."""
@@ -196,29 +224,7 @@ def main():
     options = parser.parse_args()
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     out = Path(options.out) if options.out else Path.home() / 'Pictures' / 'QuestIR-compare' / f'{stamp}-{options.eye}'
-    options.serial = find_headset(options.serial)
-    headset = Headset(options.serial)
-
-    if ':' in options.serial:
-        subprocess.run(['adb', 'connect', options.serial], capture_output=True, timeout=30)
-    code, uid = headset.shell('id -u', timeout=30)
-    if code or uid != '0':
-        raise SystemExit(f'No root adb shell on {options.serial}: press Root Now in Singularity')
-    LAST.parent.mkdir(parents=True, exist_ok=True)
-    LAST.write_text(options.serial, encoding='utf-8')
-    # The app stages its helpers when a button needs them; missing ones come from this
-    # repository's build (tools/build_headset.py).
-    for name in HELPERS:
-        code, _ = headset.shell(f'[ -f {BASE}/{name} ]')
-        if not code:
-            continue
-        if not (BUILD / name).is_file():
-            raise SystemExit(f'{BASE}/{name} is missing: press Full-res setup and a full-size colour button in the app once')
-        headset.shell(f'mkdir -p {BASE} && chmod 700 {BASE}')
-        subprocess.run(['adb', '-s', options.serial, 'push', str(BUILD / name), f'{BASE}/{name}'], check=True,
-                       capture_output=True, timeout=300)
-        headset.shell(f'chmod {"644" if name.endswith(".so") or name.endswith(".sh") else "700"} {BASE}/{name}')
-        print(f'Copied {name} to the headset')
+    headset = connect(options.serial)
     _, status = headset.shell(f'{BASE}/ir-headset --status 2>/dev/null')
     if not headset.decoder_state().startswith('stopped') and '"mode":"colour"' not in status:
         raise SystemExit('IR passthrough is running: stop it in the app first')

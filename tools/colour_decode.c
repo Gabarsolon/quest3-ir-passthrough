@@ -51,6 +51,7 @@ extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void
 extern int pthread_join(unsigned long, void **);
 extern int pthread_mutex_lock(void *), pthread_mutex_unlock(void *);
 extern int pthread_cond_signal(void *), pthread_cond_timedwait(void *, void *, const Clock *);
+extern void *pthread_self(void);
 extern void *eglGetCurrentContext(void);
 extern U eglMakeCurrent(void *, void *, void *, void *);
 extern void *render_context;
@@ -79,7 +80,7 @@ extern void glGetBufferPointerv(U, U, void **), glGetBufferParameteriv(U, U, int
 extern void glGetUniformIndices(U, int, const char **, U *), glGetActiveUniformsiv(U, int, const U *, U, int *);
 extern void glGetActiveUniformBlockiv(U, U, U, int *);
 extern void initialize_resources(void), release_resources(void);
-extern void raw_connect(void), raw_release(void);
+extern void raw_connect(void), raw_release(void), frames_make(void), frames_free(void);
 extern void glGenerateMipmap(U);
 extern void glUniform2f(int, float, float);
 extern long recv(int, void *, unsigned long, int);
@@ -94,7 +95,10 @@ extern int *__errno(void);
 
 enum { P_DEMOD, P_BLUR_X, P_BLUR_Y, P_OUTPUT, P_DUMP, P_BIN2, P_WB, P_OUTRAW, P_SHOT, P_CELLS, P_LUMHALF, P_GUIDE,
        P_SMOOTH1, P_SMOOTH2, P_LUMA, P_STATS, P_PIXELS, P_OUTRAW_PLAIN, P_BASE, P_OUTMIX, P_OUTMIX_PLAIN,
-       P_CHIPBIN, P_CHIPDETAIL, P_CHIPENERGY, P_OUTCHIP, P_OUTCHIP_PLAIN, PROGRAMS };
+       P_CHIPBIN, P_CHIPDETAIL, P_CHIPENERGY, P_OUTCHIP, P_OUTCHIP_PLAIN, P_OUTGREY, PROGRAMS };
+enum { MF_GREY, MF_MOTION, MF_SMOOTH, MF_DIFF, MF_CARRY, MF_UPDATE, MF_WIDE, MF_OUT, MF_PROGRAMS };
+#define NODES_W 146        /* motion: one value per 8x8 cells */
+#define NODES_H 110
 #define SHOT_W 1040        /* debug snapshot of a decoded image, RGBA8 */
 #define SHOT_H 780
 /* Uniform locations: P_BLUR_Y's model, P_OUTPUT's mode, then the raw passes'. */
@@ -125,6 +129,20 @@ static const int pose_offsets[POSE_FIELDS] = {
 
 typedef struct { U program; int location, pose_ok; } CacheEntry;
 typedef struct { U texture; float fields[POSE_FIELDS]; } PoseEntry;
+/* What a draw's on_enter leaves for its on_leave. Kept in our own memory, not in
+ * GUM_IC_GET_INVOCATION_DATA: Frida has room for two listeners per function
+ * (GUM_MAX_LISTENERS_PER_FUNCTION) and does not check it. With both compositor
+ * contexts rendering, glDrawElements has three (the context observer is the first), and
+ * the third one's data overwrote Frida's own fields after it: on_leave was skipped, our
+ * image stayed bound and was taken for a new camera frame. Also, a listener attached
+ * during a draw gets that draw's on_leave without an on_enter: owner_call is 0 then.
+ * A context is current on one thread only, so its draws never overlap. */
+typedef struct {
+  int unit, active, texture, replaced, owner_call, ubo_replaced, generic_ubo, fence_block, ubo;
+  long long ubo_start, ubo_size;
+  void *thread;
+} Invocation;
+
 typedef struct {
   /* Draw-hook (compositor thread) side. */
   U enabled, cleaned, errors, swap_eyes;
@@ -144,6 +162,7 @@ typedef struct {
   U chip;                      /* the camera's image is in colour already (chip merge) */
   float chip_detail, chip_edges, chip_texture;           /* strength of the raw frame's detail on it */
   float camera_detail;         /* OUTRAW: detail from the camera's image where it is grey */
+  U grey;                      /* chip mode in black and white: P_OUTGREY, no P_CHIPENERGY */
   int remove_dots;             /* OUTMIX: average the dot pattern away (softer) */
   float lens_radius;           /* of SRC_W */
   U camera_view;               /* show the camera image as it is */
@@ -191,6 +210,13 @@ typedef struct {
   U fbo_cells, tex_cells, fbo_bin2, tex_bin2, fbo_guide, tex_guide, fbo_smooth[2], tex_smooth[2];
   U fbo_base, tex_base, tex_dots, fbo_luma, tex_luma, fbo_pixels, tex_pixels, fbo_stats, tex_stats, tex_curve;
   U fbo_detail, tex_detail, fbo_energy, tex_energy;  /* chip colour */
+  /* Colour from several frames (MF* in colour_decode.js). The images rotate: each eye
+   * keeps its last grey picture and colour in a slot, the third slot takes the next. */
+  U frames, frames_state;      /* wanted; 0 not made, 1 there, 2 failed */
+  U mf_program[MF_PROGRAMS], mf_grey[3], mf_colour[3], mf_nodes[2], mf_diff, mf_limits, mf_carry, mf_chroma, mf_wide;
+  U mf_grey_fbo[3], mf_colour_fbo[3], mf_nodes_fbo[2], mf_diff_fbo, mf_carry_fbo, mf_wide_fbo;
+  U mf_slot[2], mf_spare, mf_have[2];
+  Q mf_time[2], mf_pictures;
   U shading_rate;              /* glShadingRateQCOM is there */
   U lens, lens_painted[2][2];  /* draw only the lens circle; images whose corners are black already */
   float raw_gain[2], raw_exposure[2];   /* the sensor's, from the newest frame set */
@@ -203,13 +229,10 @@ typedef struct {
   float chroma_lod;    /* raw colour: mip level the colour gains are read at (0 = per cell) */
   float temporal[4];   /* temporal denoiser: weight of the last image, -, still/moving thresholds */
   void *shot_target;
+  Invocation call;     /* the draw in progress */
 } Control;
 extern Control control;
 
-typedef struct {
-  int unit, active, texture, replaced, owner_call, ubo_replaced, generic_ubo, fence_block, ubo;
-  long long ubo_start, ubo_size;
-} Invocation;
 
 static Q now_ns(void) {
   Clock c; clock_gettime(1, &c);
@@ -301,6 +324,30 @@ void set_temporal(float weight, float still, float moving) {
 void set_camera_detail(float value) { control.camera_detail = value; }
 void set_chip(U on, float detail, float edges, float texture) { control.chip = on; control.chip_detail = detail; touch(); control.chip_edges = edges; control.chip_texture = texture; }
 void set_remove_dots(int value) { control.remove_dots = value; }
+void set_grey(U value) { control.grey = value; touch(); }
+void set_frames(U value) {
+  control.frames = value;
+  if (!value && control.frames_state == 2) control.frames_state = 0;  /* off and on again tries once more */
+  touch();
+}
+/* From frames_make (worker thread). */
+void frames_ready(const U *programs, const U *fbos, const U *textures, const float *taps) {
+  int i;
+  for (i = 0; i < MF_PROGRAMS; i++) control.mf_program[i] = programs[i];
+  for (i = 0; i < 3; i++) {
+    control.mf_grey[i] = textures[i]; control.mf_grey_fbo[i] = fbos[i];
+    control.mf_colour[i] = textures[4 + i]; control.mf_colour_fbo[i] = fbos[3 + i];
+  }
+  control.mf_chroma = textures[3];
+  for (i = 0; i < 2; i++) { control.mf_nodes[i] = textures[7 + i]; control.mf_nodes_fbo[i] = fbos[6 + i]; control.mf_slot[i] = i; control.mf_have[i] = 0; }
+  control.mf_spare = 2;
+  control.mf_diff = textures[9]; control.mf_limits = textures[10]; control.mf_diff_fbo = fbos[8];
+  control.mf_carry = textures[11]; control.mf_carry_fbo = fbos[9];
+  control.mf_wide = textures[12]; control.mf_wide_fbo = fbos[10];
+  glUseProgram(control.mf_program[MF_UPDATE]);
+  glUniform4fv(40, 64, taps);
+  control.frames_state = 1;
+}
 void set_lens_radius(float value) { control.lens_radius = value; }
 void set_camera_view(U value) { control.camera_view = value; }
 void set_debug_skip(U value) { control.debug_skip = value; }
@@ -371,6 +418,7 @@ void stats(Q *out) {
   out[37] = control.raw_unmapped; out[38] = control.raw_late; out[39] = control.raw_disagree;
   out[40] = control.raw_offline; out[41] = control.raw_connects;
   out[42] = control.vote_count[0]; out[43] = control.vote_count[1];
+  out[51] = control.frames_state | (control.mf_pictures << 2);
 }
 
 /* ---- Worker thread: our own context, no compositor state to keep. ---- */
@@ -411,7 +459,7 @@ static void stamp(int eye, int timed, int n) {
  * everything at full rate kept the GPU at 99 % and heated the headset to its limit. */
 #define SHARP_W 0.5f
 #define SHARP_STRIPS 8
-enum { ALL, SHARP_ONLY, SHARP_MIDDLE };
+enum { ALL, SHARP_ONLY, SHARP_MIDDLE, EDGES };  /* EDGES: all but the middle */
 static void draw_strips(int width, int height, int area) {
   int i;
   glEnable(0x0c11);
@@ -433,8 +481,8 @@ static void draw_strips(int width, int height, int area) {
     } else {
       int middle = i >= (STRIPS - SHARP_STRIPS) / 2 && i < (STRIPS + SHARP_STRIPS) / 2;
       int x0 = (int)(width * (0.5f - SHARP_W / 2.0f)) & ~1, x1 = width - x0;
-      if (area == SHARP_MIDDLE && !(control.debug_skip & 8)) {
-        if (control.shading_rate && !(control.debug_skip & 4) && control.camera_detail <= 0.0f) glShadingRateQCOM(0x96a9);  /* 2x2 */
+      if ((area == SHARP_MIDDLE || area == EDGES) && !(control.debug_skip & 8)) {
+        if (area == SHARP_MIDDLE && control.shading_rate && !(control.debug_skip & 4) && control.camera_detail <= 0.0f) glShadingRateQCOM(0x96a9);  /* 2x2 */
         glScissor(left, y0, (middle ? x0 : width - left) - left, y1 - y0);
         glDrawArrays(4, 0, 3);
         if (middle) {
@@ -443,7 +491,7 @@ static void draw_strips(int width, int height, int area) {
         }
         if (control.shading_rate) glShadingRateQCOM(0x96a6);  /* 1x1 */
       }
-      if (middle && !(area == SHARP_MIDDLE && (control.debug_skip & 16))) {
+      if (middle && area != EDGES && !(area == SHARP_MIDDLE && (control.debug_skip & 16))) {
         glScissor(x0, y0, x1 - x0, y1 - y0);
         glDrawArrays(4, 0, 3);
       }
@@ -598,16 +646,95 @@ static float raw_sensor(int eye, U raw) {
       }
   return swap;
 }
+/* A small image in one draw, only what the middle (AREA) needs: two motion values or one wide mean more each way. */
+static void whole(U fbo, int width, int height) {
+  glBindFramebuffer(0x8ca9, fbo);
+  glViewport(0, 0, width, height);
+  glEnable(0x0c11);
+  if (width == NODES_W) glScissor(34, 16, 78, 78);
+  else glScissor(8, 3, 21, 21);
+  glDrawArrays(4, 0, 3);
+  glDisable(0x0c11);
+}
+/* Colour from several frames: this eye's colour moved to where the scene is now and
+ * corrected with this raw frame (its groups on unit 7, the camera's image on 15). Leaves
+ * the chroma to show on unit 12. */
+static void frames_passes(int eye, float swap, int timed) {
+  U slot = control.mf_spare, old = control.mf_slot[eye];
+  Q now = now_ns();
+  int have = control.mf_have[eye] && now - control.mf_time[eye] < 300000000ULL, level, k = 0;
+  float gain = control.raw_gain[eye], root = 1.0f;
+  if (!(gain >= 0.5f && gain <= 256.0f)) gain = 17.7f;
+  for (level = 0; level < 6; level++) root = 0.5f * (root + gain / 6.8f / root);
+  float balance[4] = {swap > 0.5f ? 2.0f : 1.8f, 1.0f, 1.0f, swap > 0.5f ? 1.8f : 2.0f};
+  float trusting[4] = {have ? 1.0f : 0.0f, 0.0068f * gain, 0.8f, 0.0f}, slack[4] = {0.8f, 0.2f, 0.004f * root, 0.0f};
+  float g = gain / 17.7f, look[4] = {swap > 0.5f ? 1.0f : 0.0f, 0.2f * (1.96e-5f * g * g + 3e-7f), 0.2f * 3.06e-3f * g, 0.0f};
+  const U *program = control.mf_program;
+  glUseProgram(program[MF_GREY]);
+  glUniform4fv(28, 1, balance);
+  pass(control.mf_grey_fbo[slot], program[MF_GREY], BIN_W, BIN_H);
+  bind_2d(0, control.mf_grey[slot]);
+  glGenerateMipmap(0x0de1);
+  if (have) {
+    bind_2d(1, control.mf_grey[old]);
+    glUseProgram(program[MF_MOTION]);
+    for (level = 4; level >= 0; level--) {
+      float stage[4] = {(float)level, level == 4 ? 0.0f : 1.0f, 0.0f, 0.0f};
+      glUniform4fv(29, 1, stage);
+      bind_2d(2, control.mf_nodes[1 - k]);
+      whole(control.mf_nodes_fbo[k], NODES_W, NODES_H);
+      k = 1 - k;
+    }
+    bind_2d(2, control.mf_nodes[1 - k]);
+    glUseProgram(program[MF_SMOOTH]);
+    whole(control.mf_nodes_fbo[k], NODES_W, NODES_H);
+    bind_2d(2, control.mf_nodes[k]);
+    glUseProgram(program[MF_DIFF]);
+    glUniform4fv(28, 1, balance);
+    glUniform4fv(29, 1, slack);
+    glBindFramebuffer(0x8ca9, control.mf_diff_fbo);
+    glViewport(0, 0, BIN_W / 2, BIN_H / 2);
+    glEnable(0x0c11); glScissor(145, 72, 292, 293); glDrawArrays(4, 0, 3); glDisable(0x0c11);
+    bind_2d(3, control.mf_diff);
+  } else { bind_2d(2, control.mf_nodes[0]); bind_2d(3, control.mf_diff); }
+  stamp(eye, timed, 4);
+  bind_2d(4, control.mf_limits);
+  bind_2d(5, control.mf_colour[old]);
+  glUseProgram(program[MF_CARRY]);
+  glUniform4fv(28, 1, balance);
+  glUniform4fv(29, 1, trusting);
+  pass_area(control.mf_carry_fbo, program[MF_CARRY], GROUP_W, GROUP_H, SHARP_ONLY);
+  stamp(eye, timed, 5);
+  bind_2d(6, control.mf_carry);
+  glUseProgram(program[MF_UPDATE]);
+  glUniform4fv(30, 1, look);
+  pass_area(control.mf_colour_fbo[slot], program[MF_UPDATE], GROUP_W, GROUP_H, SHARP_ONLY);
+  bind_2d(12, control.mf_chroma);
+  glUseProgram(program[MF_WIDE]);
+  whole(control.mf_wide_fbo, 37, 28);
+  bind_2d(13, control.mf_wide);
+  stamp(eye, timed, 6);
+  control.mf_slot[eye] = slot; control.mf_spare = old;
+  control.mf_have[eye] = 1; control.mf_time[eye] = now;
+  control.mf_pictures++;
+}
 /* Chip colour: the raw frame's fine detail (unit 9), and how much of it is noise with
  * the smoothed chroma (11). Without a raw frame (0) only the chroma. */
-static void chip_passes(int eye, U raw, int timed) {
+static int chip_passes(int eye, U raw, int timed) {
   float mixing[4] = {0.0f, 0.0f, 0.0f, control.chroma_lod};
   mixing[0] = raw && control.chip_detail > 0.0f ? 1.0f : 0.0f;   /* the raw frame's brightness is there */
   mixing[1] = 1.6f + 75.0f * control.denoise;
   mixing[2] = control.chip_texture;
-  int i;
-  if (raw) raw_sensor(eye, raw);
-  if (raw && control.chip_detail > 0.0f) {
+  int i, frames;
+  float swap = 0.0f;
+  if (raw) swap = raw_sensor(eye, raw);
+  if (!control.frames && control.frames_state == 1) { frames_free(); control.frames_state = 0; }
+  if (control.frames && raw && !control.grey && !control.frames_state) {
+    frames_make();
+    if (control.frames_state != 1) control.frames_state = 2;
+  }
+  frames = control.frames && raw && !control.grey && control.frames_state == 1;
+  if (raw && (control.chip_detail > 0.0f || frames)) {
     bind_2d(10, raw);
     pass(control.fbo_bin2, control.programs[P_CHIPBIN], BIN_W, BIN_H);
     stamp(eye, timed, 1);
@@ -617,11 +744,17 @@ static void chip_passes(int eye, U raw, int timed) {
   } else { stamp(eye, timed, 1); stamp(eye, timed, 2); }
   bind_2d(7, control.tex_bin2);
   bind_2d(9, control.tex_detail);
+  if (control.grey) {
+    for (i = 3; i < STAMPS - 1; i++) stamp(eye, timed, i);
+    return 0;
+  }
   glUseProgram(control.programs[P_CHIPENERGY]);
   glUniform4fv(30, 1, mixing);
   raw_pass(eye, -1.0f, P_CHIPENERGY, control.fbo_energy, BIN_W, BIN_H);
   bind_2d(11, control.tex_energy);
+  if (frames) { stamp(eye, timed, 3); frames_passes(eye, swap, timed); return 1; }
   for (i = 3; i < STAMPS - 1; i++) stamp(eye, timed, i);
+  return 0;
 }
 static void raw_passes(int eye, U raw, int timed) {
   U front = control.wb_front;
@@ -737,7 +870,8 @@ static int decode(int eye, U camera, U index, int dump, U raw) {
   if (!control.decode_on) raw = 0;
   int chip = control.chip && control.decode_on;  /* without a raw frame: the camera's image as it is */
   control.lens = (raw || chip) && control.lens_painted[eye][index];
-  if (chip) chip_passes(eye, raw, timed);
+  int frames = chip ? chip_passes(eye, raw, timed) : 0;
+  if (chip) {}
   else if (raw) raw_passes(eye, raw, timed);
   else if (control.decode_on && !chip) {
     pass(control.fbo_demod, control.programs[P_DEMOD], END_W, END_H);
@@ -779,9 +913,15 @@ static int decode(int eye, U camera, U index, int dump, U raw) {
     int out_w = control.out_w ? (int)control.out_w : SRC_W, out_h = control.out_h ? (int)control.out_h : SRC_H;
     glBindFramebuffer(0x8ca9, control.fbo_out[eye][index]);
     glViewport(0, 0, out_w, out_h);
-    if (chip) {
+    if (chip && control.grey) {
+      float mixing[4] = {raw ? control.chip_detail : 0.0f, 1.5f * control.chip_texture, control.brightness, 0.0f};
+      temporal[1] = 0.0f;  /* no temporal denoiser here */
+      glUseProgram(control.programs[P_OUTGREY]);
+      glUniform4fv(30, 1, mixing);
+    } else if (chip) {
       float mixing[4] = {raw ? control.chip_detail : 0.0f, 1.6f + 75.0f * control.denoise, control.brightness, raw ? control.chip_edges : 0.0f};
-      glUseProgram(control.programs[temporal[1] > 0.5f ? P_OUTCHIP : P_OUTCHIP_PLAIN]);
+      if (frames) temporal[1] = 0.0f;  /* no temporal denoiser here either */
+      glUseProgram(frames ? control.mf_program[MF_OUT] : control.programs[temporal[1] > 0.5f ? P_OUTCHIP : P_OUTCHIP_PLAIN]);
       glUniform4fv(30, 1, mixing);
     } else if (raw && control.camera_detail > 0.0f) {
       /* Pink noise, about 0.02 of brightness at gain 60, goes with the root of the gain. */
@@ -806,7 +946,13 @@ static int decode(int eye, U camera, U index, int dump, U raw) {
       glUniform4fv(control.locations[L_MODE], 1, mode);
     }
     if ((!raw && !chip) || temporal[1] > 0.5f) glUniform4fv(20, 1, temporal);
-    draw_strips(out_w, out_h, raw && !chip ? SHARP_MIDDLE : ALL);
+    draw_strips(out_w, out_h, frames ? SHARP_ONLY : raw && !chip ? SHARP_MIDDLE : ALL);
+    if (frames) {
+      float mixing[4] = {control.chip_detail, 1.6f + 75.0f * control.denoise, control.brightness, control.chip_edges};
+      glUseProgram(control.programs[P_OUTCHIP_PLAIN]);
+      glUniform4fv(30, 1, mixing);
+      draw_strips(out_w, out_h, EDGES);
+    }
     control.lens_painted[eye][index] = raw || chip ? 1 : 0;
   }
   control.lens = 0;
@@ -1005,12 +1151,13 @@ static int bind_pose_copy(Invocation *call, const unsigned char *block, const Po
 }
 
 void on_enter(GumInvocationContext *ic) {
-  Invocation *call = GUM_IC_GET_INVOCATION_DATA(ic, Invocation);
+  (void)ic;
+  if (!render_context || eglGetCurrentContext() != render_context) return;
+  Invocation *call = &control.call;
   call->replaced = 0;
-  call->owner_call = 0;
   call->ubo_replaced = 0;
   call->fence_block = -1;
-  if (!render_context || eglGetCurrentContext() != render_context) return;
+  call->thread = pthread_self();
   call->owner_call = 1;
   control.owner_calls++;
   Q now = now_ms();
@@ -1149,9 +1296,16 @@ void on_enter(GumInvocationContext *ic) {
 }
 
 void on_leave(GumInvocationContext *ic) {
-  Invocation *call = GUM_IC_GET_INVOCATION_DATA(ic, Invocation);
+  (void)ic;
+  Invocation *call = &control.call;
+  if (!render_context) return;
+  if (eglGetCurrentContext() != render_context) {
+    /* Another context's draw, or ours changed its context on the way: then stop. */
+    if (call->owner_call && call->thread == pthread_self()) { call->owner_call = 0; fail(); control.owner_calls--; }
+    return;
+  }
   if (!call->owner_call) return;
-  if (eglGetCurrentContext() != render_context) { fail(); control.owner_calls--; return; }
+  call->owner_call = 0;
   if (call->replaced) {
     glActiveTexture(0x84c0 + call->unit);
     glBindTexture(0x8d65, call->texture);
